@@ -32,6 +32,14 @@ import re
 import sys
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+_IST = ZoneInfo("Asia/Kolkata")
+
+
+def _today_ist() -> date:
+    """Return today's calendar date in Asia/Kolkata (IST)."""
+    return datetime.now(_IST).date()
 
 # Add repo root to sys.path
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -253,8 +261,8 @@ def register_manual_cycle(
     call_token: Optional[str] = None,
     put_token: Optional[str] = None,
     qty: int = 65,
-    expiry_iso: str = "2026-11-17",
-    start_date_iso: str = "2026-11-11",
+    expiry_iso: Optional[str] = None,
+    start_date_iso: Optional[str] = None,
     spot: Optional[float] = None,
     dry_run: bool = False,
     redis_client: Optional[Any] = None,
@@ -273,8 +281,14 @@ def register_manual_cycle(
     strategy_key = "5day_strategy" if is_tue else "3day_strategy"
     snapshot_file = ACTIVE_SNAPSHOT_FILE if is_tue else THURSDAY_SNAPSHOT_FILE
 
-    expiry_dt = datetime.strptime(expiry_iso, "%Y-%m-%d").date()
-    start_dt = datetime.strptime(start_date_iso, "%Y-%m-%d").date()
+    start_dt = datetime.strptime(start_date_iso, "%Y-%m-%d").date() if start_date_iso else _today_ist()
+    expiry_dt = (
+        datetime.strptime(expiry_iso, "%Y-%m-%d").date()
+        if expiry_iso
+        else get_next_weekly_expiry(start_dt)
+    )
+    start_date_iso = start_dt.strftime("%Y-%m-%d")
+    expiry_iso = expiry_dt.strftime("%Y-%m-%d")
     expiry_file = format_expiry_file(expiry_dt)
     start_file = format_expiry_file(start_dt)
 
@@ -505,8 +519,8 @@ def main() -> int:
     parser.add_argument("--interactive", action="store_true", help="Force step-by-step interactive wizard mode")
     parser.add_argument("--track", type=str, default="tuesday", choices=["tuesday", "thursday"], help="Strategy track (default: tuesday)")
     parser.add_argument("--broker", type=str, default="upstox", help="Broker name (default: upstox)")
-    parser.add_argument("--expiry", type=str, default=None, help="Expiry date YYYY-MM-DD (default: next weekly expiry e.g. 2026-11-17)")
-    parser.add_argument("--start-date", type=str, default=None, help="Strategy start date YYYY-MM-DD (default: 2026-11-11 for Wednesday start)")
+    parser.add_argument("--expiry", type=str, default=None, help="Expiry date YYYY-MM-DD (default: next weekly expiry from start date)")
+    parser.add_argument("--start-date", type=str, default=None, help="Strategy start date YYYY-MM-DD (default: today's IST date)")
     parser.add_argument("--call-strike", type=int, default=None, help="Call option strike")
     parser.add_argument("--put-strike", type=int, default=None, help="Put option strike")
     parser.add_argument("--call-price", type=float, default=None, help="Call buy average price")
@@ -520,16 +534,10 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    # Determine default dates
-    target_expiry = args.expiry
-    if not target_expiry:
-        try:
-            next_exp = get_next_weekly_expiry(date.today())
-            target_expiry = next_exp.strftime("%Y-%m-%d")
-        except Exception:
-            target_expiry = "2026-11-17"
-
-    start_date = args.start_date or "2026-11-11"
+    # Determine default dates (IST)
+    start_date = args.start_date or _today_ist().strftime("%Y-%m-%d")
+    start_dt = datetime.strptime(start_date, "%Y-%m-%d").date()
+    target_expiry = args.expiry or get_next_weekly_expiry(start_dt).strftime("%Y-%m-%d")
 
     call_strike = args.call_strike
     put_strike = args.put_strike
@@ -641,13 +649,16 @@ def main() -> int:
                 dry_run = True
 
     # Final summary review before committing
+    strategy_label = "5day_strategy" if args.track == "tuesday" else "3day_strategy"
+    start_day_name = datetime.strptime(start_date, "%Y-%m-%d").strftime("%A")
+    expiry_day_name = datetime.strptime(target_expiry, "%Y-%m-%d").strftime("%A")
     print("\n" + "=" * 68)
     print("📋 REVIEW TRADE DETAILS BEFORE REGISTRATION:")
     print("-" * 68)
-    print(f"  • Strategy Track:   {args.track.upper()} (5day_strategy)")
+    print(f"  • Strategy Track:   {args.track.upper()} ({strategy_label})")
     print(f"  • Broker:           {args.broker.upper()}")
-    print(f"  • Strategy Start:   {start_date} (Wednesday)")
-    print(f"  • Contract Expiry:  {target_expiry} (Tuesday)")
+    print(f"  • Strategy Start:   {start_date} ({start_day_name})")
+    print(f"  • Contract Expiry:  {target_expiry} ({expiry_day_name})")
     print(f"  • Quantity:         {qty} contracts")
     print(f"  • CALL Leg:         Strike {call_strike} CE @ ₹{call_price:.2f} (Order ID: {call_oid})")
     print(f"  • PUT Leg:          Strike {put_strike} PE @ ₹{put_price:.2f} (Order ID: {put_oid})")
@@ -688,11 +699,14 @@ def main() -> int:
     print("\n" + "=" * 68)
     print(f"✅ REGISTRATION STATUS: {res.get('status').upper()}")
     if not dry_run:
-        print("  • Snapshot saved to:       /home/ubuntu/sqlite/strategies/current_week_buy.json")
-        print("  • Duplicate Entry Guard:   Active snapshot + SQLite + broker order checks")
-        print("  • LIVE_EXIT_TRIGGER_TUESDAY: true (Automated exit on Wednesday active)")
-        print("  • ORDERS_LIVE_TUE:         2 (Both legs authorized)")
-        print("  • Alpha FSM state:         DUAL_LONG active with trailing stops armed")
+        gate_key = "ORDERS_LIVE_TUE" if args.track == "tuesday" else "ORDERS_LIVE_THU"
+        exit_trigger_key = "LIVE_EXIT_TRIGGER_TUESDAY" if args.track == "tuesday" else "LIVE_EXIT_TRIGGER_THURSDAY"
+        print(f"  • Cycle ID:              {res.get('cycle_id')}")
+        print(f"  • Snapshot saved to:     {res.get('snapshot_file')}")
+        print("  • Duplicate Entry Guard: Active snapshot + SQLite + broker order checks")
+        print(f"  • Exit Authorization:    Deferred to Alpha FSM / 20% Monitor ({gate_key} not pre-armed)")
+        print(f"  • Exit Execution Gate:   Ensure {exit_trigger_key}=true in Redis / .env")
+        print("  • Alpha FSM state:       DUAL_LONG active (trailing stops armed)")
     print("=" * 68 + "\n")
     return 0
 

@@ -302,3 +302,56 @@ def test_interactive_wizard_flow():
         assert call_kwargs["qty"] == 65
         assert call_kwargs["expiry_iso"] == "2026-11-17"
         assert call_kwargs["dry_run"] is True
+
+
+def test_default_dates_use_today_ist_and_next_expiry():
+    """Verify omitted start_date/expiry resolve from today's IST date rather than hardcoded November dates."""
+    with patch("scripts.register_manual_entry._today_ist", return_value=date(2026, 12, 1)), \
+         patch("scripts.register_manual_entry.get_next_weekly_expiry", return_value=date(2026, 12, 8)):
+        res = register_manual_cycle(
+            track="tuesday",
+            broker="upstox",
+            call_strike=25900,
+            put_strike=26000,
+            call_price=254.95,
+            put_price=260.00,
+            call_order_id="261201000124333",
+            put_order_id="261201000121210",
+            qty=65,
+            dry_run=True,
+        )
+    assert res["week_start_date"] == "20261201"
+    assert res["expiry_date"] == "20261208"
+    assert res["cycle_id"] == "CYCLE-TUE-20261201-20261208"
+
+
+def test_main_omitted_dates_passes_today_ist(capsys):
+    """Verify CLI main() passes dynamic today IST date and next expiry when flags are omitted."""
+    from scripts.register_manual_entry import main
+
+    argv = [
+        "register_manual_entry.py",
+        "--track", "tuesday",
+        "--call-strike", "25900",
+        "--put-strike", "26000",
+        "--call-price", "254.95",
+        "--put-price", "260.00",
+        "--call-order-id", "OID1",
+        "--put-order-id", "OID2",
+        "--dry-run",
+        "-y",
+    ]
+    with patch("sys.argv", argv), \
+         patch("scripts.register_manual_entry._today_ist", return_value=date(2026, 12, 1)), \
+         patch("scripts.register_manual_entry.get_next_weekly_expiry", return_value=date(2026, 12, 8)), \
+         patch("scripts.register_manual_entry.register_manual_cycle", return_value={"status": "dry_run"}) as mock_reg:
+        ret = main()
+        assert ret == 0
+        call_kwargs = mock_reg.call_args[1]
+        assert call_kwargs["start_date_iso"] == "2026-12-01"
+        assert call_kwargs["expiry_iso"] == "2026-12-08"
+
+    captured = capsys.readouterr()
+    assert "2026-12-01 (Tuesday)" in captured.out
+    assert "2026-12-08 (Tuesday)" in captured.out
+
