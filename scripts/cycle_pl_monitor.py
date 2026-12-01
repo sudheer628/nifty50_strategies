@@ -551,9 +551,9 @@ def _place_market_sell(broker: "BrokerView", leg: Dict[str, Any], qty: int) -> D
     """The only place that submits an order. Called only from run_profit_exit when execute=True."""
     pos = broker.position_for(instrument_token=leg["instrument_token"]) or {}
     position = {"instrument_token": leg["instrument_token"], "tradingsymbol": leg["symbol"]}
-    product = broker.adapter.get_exit_product(pos) if pos else None
+    product = broker.adapter.get_exit_product(pos)
     return broker.adapter.place_exit_order_market(
-        broker.token, position, qty, product=product or "D", tag=PROFIT_EXIT_TAG,
+        broker.token, position, qty, product=product, tag=PROFIT_EXIT_TAG,
     )
 
 
