@@ -125,6 +125,10 @@ class FakeBroker:
         for p in self.positions:
             if instrument_token and p["instrument_token"] == instrument_token:
                 return p
+        if strike and opt_type and expiry:
+            for p in self.positions:
+                if m._contract_matches(p, strike, opt_type, expiry):
+                    return p
         return None
 
     def sells_today(self, instrument_token, symbol):
@@ -356,6 +360,10 @@ class FakeBrokerState:
         for p in self.positions:
             if instrument_token and p["instrument_token"] == instrument_token:
                 return p
+        if strike and opt_type and expiry:
+            for p in self.positions:
+                if m._contract_matches(p, strike, opt_type, expiry):
+                    return p
         return None
 
     def sells_today(self, instrument_token, symbol):
