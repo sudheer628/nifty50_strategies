@@ -33,18 +33,17 @@ Before making any diagnoses or code edits, inspect the active production runtime
 Run `crontab -l` in bash to determine which scripts are currently active and their execution cadence:
 - **Master Weekly Track (Tuesday–Monday 5-Day Strategy)**:
   - `strategies/weekly_option_collector.py` (:01 and :31 past every hour, 04:01–10:01 UTC = 09:31–15:31 IST)
-    - Starts standard weekly cycle on Tuesday (`CYCLE-TUE-YYYYMMDD`) when `LIVE_BUY_TRIGGER_TUESDAY=true`. Auto-disarms to `false` in Redis immediately upon fill.
+    - Starts standard weekly cycle on Tuesday (`CYCLE-TUE-YYYYMMDD`) when `LIVE_BUY_TRIGGER_TUESDAY=true` (`Redis -> .env -> false` precedence; static `true` in `.env`, no auto-disarm on fill since commit `b1fcbee`).
   - `strategies/peak_profit_monitor.py` (:16 and :46 past every hour, 03:46–09:46 UTC)
   - `strategies/monday_gamma_sniper.py` (Mondays every 10m, 07:00–09:50 UTC)
   - `scripts/run_weekly_close.py` (Mondays 10:07 UTC / Tue 03:37 UTC deferred)
 - **Parallel 3-Day Track (Thursday–Monday 3-Day Strategy)**:
   - `strategies/thursday_option_collector.py` (:02 and :32 past every hour on Mon, Thu, Fri, 04:02–10:02 UTC = 09:32–15:32 IST)
-    - Starts standard 3-day cycle on Thursday (`CYCLE-THU-YYYYMMDD`) when `LIVE_BUY_TRIGGER_THURSDAY=true`. Auto-disarms to `false` in Redis immediately upon fill.
+    - Starts standard 3-day cycle on Thursday (`CYCLE-THU-YYYYMMDD`) when `LIVE_BUY_TRIGGER_THURSDAY=true` (`Redis -> .env -> false` precedence; static `true` in `.env`, no auto-disarm on fill since commit `b1fcbee`).
   - `strategies/peak_profit_monitor.py --track thursday` (:17 and :47 past every hour)
   - `scripts/run_thursday_close.py` (Mondays 10:08 UTC / Tue 03:38 UTC deferred)
-- **Daily Post-Market Buy Trigger Reset Orchestrator (`scripts/reset_daily_buy_triggers.py`)**:
-  - Runs at 15:45 IST (`15 10 * * 2,4` UTC): re-arms the day's buy trigger flag back to `true` in Redis for the next cycle (Tuesday re-arms `LIVE_BUY_TRIGGER_TUESDAY`, Thursday re-arms `LIVE_BUY_TRIGGER_THURSDAY`).
-  - Enforces market-hours lockout (09:15-15:30 IST) to block accidental mid-day re-arming.
+- **Deprecated Post-Market Trigger Reset (`scripts/reset_daily_buy_triggers.py`)**:
+  - Decommissioned in commit `b1fcbee` (runs as a deprecation no-op). Duplicate entry prevention relies on `check_duplicate_entry_guard()` + active snapshot (`FILLED` / `PAPER_ENTRY`), not Redis flag toggling.
 - **Live Exit Managers & Broker Manual-Exit Auto-Reconciliation**:
   - `scripts/Tuesday-Fno-Exit-Orders-V1.py` (Every 1 min during market hours)
   - `scripts/Thursday-Fno-Exit-Orders-V1.py` (Every 1 min during market hours)
@@ -128,14 +127,11 @@ AI models often become excessively cautious about rare or extreme failure scenar
   - Position reconciliation (`scripts/auto_record_manual_exit.py`) runs at every collector execution (even if `ORDERS_LIVE_*` is 0). It detects zero net position with same-day sell quantity, marks the leg `MANUAL_CLOSED` in Alpha FSM, purges Redis authorization/trailing keys, updates `active_strategies.json`, and syncs MongoDB.
   - When all legs reach terminal states (`HARVESTED_CLOSED`, `TRAILING_STOP_CLOSED`, `SALVAGED_CLOSED`, `MANUAL_CLOSED`), the cycle snapshot is marked `status="closed"`, and exit gates (`ORDERS_LIVE_TUE=0` / `fno:orders_live:tuesday=0` or `ORDERS_LIVE_THU=0` / `fno:orders_live:thursday=0`) are disarmed.
   - In `sentinel-hermes`, exit alerts are strictly suppressed on `MANUAL_CLOSED` legs to prevent bogus alerts for already-closed positions.
-- **Auto-Disarm on Fill & Collector Idempotency (Elimination of Intra-Day Duplicate BUY Orders)**:
-  - When paired MARKET BUY fills (`entry_status == "FILLED"`):
-    - For Tuesday cycle: `LIVE_BUY_TRIGGER_TUESDAY` is immediately auto-disarmed to `"false"` in Redis via `set_config_value()`.
-    - For Thursday cycle: `LIVE_BUY_TRIGGER_THURSDAY` is immediately auto-disarmed to `"false"` in Redis.
-  - Subsequent cron runs on the same day (e.g. 10:01 / 10:02 IST) see the flag as `false` and skip entry.
-  - Collector hard code guard: Both collectors enforce an idempotency barrier before entering: if `week_start_date == today_str and (entry_status in ("FILLED", "PAPER_ENTRY") or status == "closed")`, buy placement is strictly blocked regardless of CLI flags or Redis status.
-  - Smart Entry Gate deferral leaves the trigger flag `true` so deferred 10:01/10:31 IST ticks can enter; only an actual `FILLED` status auto-disarms the flag.
-  - Post-market EoD script (`scripts/reset_daily_buy_triggers.py`) re-arms the day's flag to `"true"` at 15:45 IST on Tuesday (`LIVE_BUY_TRIGGER_TUESDAY`) and Thursday (`LIVE_BUY_TRIGGER_THURSDAY`) for next week's cycles. Mid-day re-arming is blocked during market hours (09:15–15:30 IST) unless `--force` is used.
+- **Static Buy Triggers & Collector Idempotency (Elimination of Intra-Day Duplicate BUY Orders)**:
+  - Since commit `b1fcbee`, `LIVE_BUY_TRIGGER_TUESDAY` and `LIVE_BUY_TRIGGER_THURSDAY` remain static (`true` in `.env`, overridden only if manually set in Redis). Collectors do **not** auto-disarm the Redis flag on fill, and `reset_daily_buy_triggers.py` is deprecated.
+  - Duplicate entry prevention is enforced by both:
+    1. Active snapshot barrier: if `week_start_date == today_str` and (`entry_status in ("FILLED", "PAPER_ENTRY")` or `status == "closed"`), entry aborts.
+    2. `check_duplicate_entry_guard()` in `common/entry_order_manager.py`: checks SQLite `buy_snapshots`, live broker order book (`TUE-BUY`/`THU-BUY`), and open broker positions before placing paired market orders.
 - **Exact Contract Matching**:
   - `contract_matches()` enforces matching of underlying (`NIFTY`), strike, option type (`CE`/`PE`), and resolved expiry. Symbols without expiry (e.g. `NIFTY24000CE`) must reject to prevent cross-expiry position confusion.
   - Order statuses with spaces or mixed case (e.g., `"Partially Filled"`, `"Trigger Pending"`) must be normalized using `normalize_order_status()`.

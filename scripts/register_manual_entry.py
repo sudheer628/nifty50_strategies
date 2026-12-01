@@ -8,7 +8,7 @@ suppresses automated duplicate BUY orders on Wednesday, and registers:
   2. Alpha FSM decoupled state with intrinsic/extrinsic decomposition
   3. Unified strategy store (active_strategies.json) & MongoDB Atlas
   4. Redis authorization keys, managed order IDs, and initial trailing stops
-  5. Sets LIVE_BUY_TRIGGER_TUESDAY=false and LIVE_EXIT_TRIGGER_TUESDAY=true
+  5. Enables LIVE_EXIT_TRIGGER_TUESDAY=true in Redis for exit automation
 
 Usage:
   # 1. Auto-detect from broker order book (Recommended):
@@ -689,7 +689,7 @@ def main() -> int:
     print(f"✅ REGISTRATION STATUS: {res.get('status').upper()}")
     if not dry_run:
         print("  • Snapshot saved to:       /home/ubuntu/sqlite/strategies/current_week_buy.json")
-        print("  • LIVE_BUY_TRIGGER_TUESDAY: false (Automated buy on Wednesday blocked)")
+        print("  • Duplicate Entry Guard:   Active snapshot + SQLite + broker order checks")
         print("  • LIVE_EXIT_TRIGGER_TUESDAY: true (Automated exit on Wednesday active)")
         print("  • ORDERS_LIVE_TUE:         2 (Both legs authorized)")
         print("  • Alpha FSM state:         DUAL_LONG active with trailing stops armed")

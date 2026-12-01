@@ -809,3 +809,25 @@ def test_reconcile_broker_positions_different_contract_not_treated_as_shared(moc
         updated_snap = json.load(f)
     assert updated_snap["alpha_fsm"]["call_leg"]["status"] == "MANUAL_CLOSED"
 
+
+def test_reconcile_skips_paper_broker_cleanly(tmp_path):
+    """Paper-mode cycles should skip broker reconciliation cleanly without Unsupported broker 'paper' warnings."""
+    snap_file = str(tmp_path / "paper_snap.json")
+    with open(snap_file, "w") as f:
+        json.dump({
+            "status": "active",
+            "broker": "paper",
+            "expiry_date": "2026-12-01",
+            "call_strike": 26000,
+            "put_strike": 26100,
+            "alpha_fsm": {"call_leg": {"status": "ACTIVE"}, "put_leg": {"status": "ACTIVE"}},
+        }, f)
+
+    with patch("scripts.auto_record_manual_exit.ACTIVE_SNAPSHOT_FILE", snap_file):
+        res = reconcile_broker_positions_with_snapshot("5day_strategy", broker="paper", redis_client=MockRedis())
+
+    assert res["reconciled"] is False
+    assert res["broker"] == "paper"
+    assert res["reason"] == "paper_mode"
+    assert res["errors"] == []
+

@@ -586,6 +586,10 @@ def reconcile_broker_positions_with_snapshot(
     active_broker = (broker or snap.get("broker") or os.getenv("TUESDAY_BROKER" if track == "5day_strategy" else "THURSDAY_BROKER") or ("upstox" if track == "5day_strategy" else "angelone")).lower().strip()
     result["broker"] = active_broker
 
+    if active_broker == "paper":
+        result["reason"] = "paper_mode"
+        return result
+
     # Retrieve broker token
     try:
         from common.entry_order_manager import get_broker_token
