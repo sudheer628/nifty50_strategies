@@ -41,11 +41,13 @@ IST = timezone(timedelta(hours=5, minutes=30))
 TRACKS = {
     "tuesday": {
         "strategy_name": "nifty50_weekly_option_collector",
+        "strategy_names": ("nifty50_weekly_option_collector", "nifty50_options_strategy"),
         "buy_tag": "TUE-BUY",
         "db_glob": "nifty50_weekly_data_*_*.db",
     },
     "thursday": {
         "strategy_name": "nifty50_thursday_3day_collector",
+        "strategy_names": ("nifty50_thursday_3day_collector",),
         "buy_tag": "THU-BUY",
         "db_glob": "nifty50_thursday_data_*_*.db",
     },
@@ -71,7 +73,9 @@ def _ro_connect(db_path: str) -> sqlite3.Connection:
 def find_latest_cycle(track: str, cycle_id: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
     """Return (db_path, buy_snapshot_row) for the newest FILLED cycle of the track."""
     spec = TRACKS[track]
-    best: Optional[Tuple[int, str, Dict[str, Any]]] = None
+    strategy_names = tuple(spec.get("strategy_names") or (spec["strategy_name"],))
+    placeholders = ",".join("?" for _ in strategy_names)
+    best: Optional[Tuple[Tuple[int, str], str, Dict[str, Any]]] = None
     for db_path in glob.glob(os.path.join(SQLITE_DIR, spec["db_glob"])):
         try:
             conn = _ro_connect(db_path)
@@ -81,13 +85,13 @@ def find_latest_cycle(track: str, cycle_id: Optional[str] = None) -> Tuple[str, 
             conn.row_factory = sqlite3.Row
             if cycle_id:
                 rows = conn.execute(
-                    "SELECT * FROM strategy_buy_snapshots WHERE strategy_name = ? AND cycle_id = ?",
-                    (spec["strategy_name"], cycle_id),
+                    f"SELECT * FROM strategy_buy_snapshots WHERE strategy_name IN ({placeholders}) AND cycle_id = ?",
+                    (*strategy_names, cycle_id),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM strategy_buy_snapshots WHERE strategy_name = ? AND entry_status = 'FILLED'",
-                    (spec["strategy_name"],),
+                    f"SELECT * FROM strategy_buy_snapshots WHERE strategy_name IN ({placeholders}) AND entry_status = 'FILLED'",
+                    strategy_names,
                 ).fetchall()
         except sqlite3.Error:
             rows = []
@@ -95,7 +99,7 @@ def find_latest_cycle(track: str, cycle_id: Optional[str] = None) -> Tuple[str, 
             conn.close()
         for row in rows:
             row = dict(row)
-            key = int(row.get("captured_at") or 0)
+            key = (int(row.get("captured_at") or 0), str(row.get("week_start_date") or ""))
             if best is None or key > best[0]:
                 best = (key, db_path, row)
     if best is None:
@@ -339,8 +343,8 @@ def _resolve_leg(broker: BrokerView, leg_name: str, opt_type: str, db_row: Dict[
     }
 
 
-def _snapshot_entry_qty(track: str, cycle_id: str) -> Optional[int]:
-    """entry_qty of the active local snapshot if it is the same cycle (fallback only)."""
+def _load_active_snapshot(track: str, cycle_id: str) -> Optional[Dict[str, Any]]:
+    """Load the active local snapshot JSON if it matches cycle_id."""
     fname = "current_week_buy.json" if track == "tuesday" else "current_thursday_buy.json"
     try:
         with open(os.path.join(SQLITE_DIR, fname), encoding="utf-8") as fh:
@@ -349,8 +353,32 @@ def _snapshot_entry_qty(track: str, cycle_id: str) -> Optional[int]:
         return None
     if str(snap.get("cycle_id") or "") != cycle_id:
         return None
+    return snap
+
+
+def _snapshot_entry_qty(track: str, cycle_id: str) -> Optional[int]:
+    """entry_qty of the active local snapshot if it is the same cycle (fallback only)."""
+    snap = _load_active_snapshot(track, cycle_id)
+    if not snap:
+        return None
     qty = int(_f(snap.get("entry_qty")))
     return qty if qty > 0 else None
+
+
+def _snapshot_prior_sold_price(track: str, cycle_id: str, leg: str) -> Optional[float]:
+    """Exit price recorded in active snapshot alpha_fsm for an earlier-day closed leg (fallback)."""
+    snap = _load_active_snapshot(track, cycle_id)
+    if not snap:
+        return None
+    fsm = snap.get("alpha_fsm")
+    if not isinstance(fsm, dict):
+        return None
+    leg_key = "call_leg" if leg == "CALL" else "put_leg"
+    leg_data = fsm.get(leg_key)
+    if not isinstance(leg_data, dict):
+        return None
+    px = _f(leg_data.get("exit_price"))
+    return px if px > 0 else None
 
 
 def _leg_status(open_qty: int, sold_qty: int) -> str:
@@ -385,9 +413,16 @@ def evaluate_cycle(track: str, broker_name: Optional[str] = None, cycle_id: Opti
         if spec_leg["open_qty"] > 0:
             ltp = broker.ltp(spec_leg["instrument_token"], spec_leg["symbol"])
         prior_price = None
+        prior_source = None
         sold_today = sum(q for q, _, _ in sells)
         if spec_leg["buy_qty"] - spec_leg["open_qty"] - sold_today > 0:
             prior_price = load_prior_sold_price(db_path, cycle, leg_name)
+            if prior_price is not None:
+                prior_source = "local DB"
+            else:
+                prior_price = _snapshot_prior_sold_price(track, cycle, leg_name)
+                if prior_price is not None:
+                    prior_source = "local snapshot"
         val = value_leg(spec_leg["buy_qty"], spec_leg["buy_price"], spec_leg["open_qty"], ltp, sells, prior_price)
         val.update({
             "leg": leg_name,
@@ -399,7 +434,7 @@ def evaluate_cycle(track: str, broker_name: Optional[str] = None, cycle_id: Opti
             "qty_source": spec_leg["qty_source"],
             "status": _leg_status(spec_leg["open_qty"], sold_today + val["prior_sold_qty"]),
             "sold_source": (
-                "broker order book" if sold_today else ("local DB" if prior_price is not None and val["prior_sold_qty"] > 0 else None)
+                "broker order book" if sold_today else (prior_source if val["prior_sold_qty"] > 0 else None)
             ),
         })
         legs_out[leg_name] = val

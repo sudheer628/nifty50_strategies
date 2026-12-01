@@ -563,3 +563,90 @@ def test_cancel_only_inside_cancel_helper():
     start = src.index("def _cancel_and_confirm")
     end = src.index("def run_profit_exit")
     assert "cancel_order(" in src[start:end]
+
+
+def _write_weekly_db(dirpath, filename, strategy_name, cycle_id, week_start, expiry,
+                     call_strike, put_strike, call_buy, put_buy, captured_at):
+    path = os.path.join(dirpath, filename)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE strategy_buy_snapshots (strategy_name TEXT, cycle_id TEXT, week_start_date TEXT, "
+        "expiry_date TEXT, call_strike INTEGER, put_strike INTEGER, call_buy_price REAL, put_buy_price REAL, "
+        "captured_at INTEGER, call_order_id TEXT, put_order_id TEXT, entry_status TEXT, broker TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO strategy_buy_snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (strategy_name, cycle_id, week_start, expiry, call_strike, put_strike,
+         call_buy, put_buy, captured_at, "MAN_CE", "MAN_PE", "FILLED", "upstox"),
+    )
+    conn.execute(
+        "CREATE TABLE strategy_hourly_data (id INTEGER PRIMARY KEY, cycle_id TEXT, "
+        "fsm_call_exit_price REAL, fsm_put_exit_price REAL)"
+    )
+    conn.commit()
+    conn.close()
+    return path
+
+
+def test_tuesday_manual_entry_strategy_name_selected_over_older_auto_cycle(tmp_path, monkeypatch):
+    _write_weekly_db(
+        str(tmp_path), "nifty50_weekly_data_20261125_20261201.db",
+        "nifty50_weekly_option_collector", "CYCLE-TUE-20261125", "20261125", "20261201",
+        25700, 25800, 287.1, 236.75, 1795579266,
+    )
+    manual_db = _write_weekly_db(
+        str(tmp_path), "nifty50_weekly_data_20261201_20261208.db",
+        "nifty50_options_strategy", "CYCLE-TUE-20261201-20261208", "20261201", "20261208",
+        25900, 26000, 254.95, 260.00, 1796104127,
+    )
+    monkeypatch.setattr(m, "SQLITE_DIR", str(tmp_path))
+
+    db_path, row = m.find_latest_cycle("tuesday")
+    assert db_path == manual_db
+    assert row["cycle_id"] == "CYCLE-TUE-20261201-20261208"
+    assert row["strategy_name"] == "nifty50_options_strategy"
+
+
+def test_manual_tuesday_cycle_earlier_day_close_uses_snapshot_qty_and_exit_price(tmp_path, monkeypatch):
+    import json as _json
+
+    _write_weekly_db(
+        str(tmp_path), "nifty50_weekly_data_20261201_20261208.db",
+        "nifty50_options_strategy", "CYCLE-TUE-20261201-20261208", "20261201", "20261208",
+        25900, 26000, 254.95, 260.00, 1796104127,
+    )
+    (tmp_path / "current_week_buy.json").write_text(_json.dumps({
+        "cycle_id": "CYCLE-TUE-20261201-20261208",
+        "entry_qty": 65,
+        "alpha_fsm": {
+            "call_leg": {"status": "MANUAL_CLOSED", "exit_price": 278.0},
+            "put_leg": {"status": "ACTIVE", "exit_price": None},
+        },
+    }))
+    monkeypatch.setattr(m, "SQLITE_DIR", str(tmp_path))
+
+    # Next-day run: CE already closed yesterday (no position, no order book entry); PE open at broker.
+    fake = FakeBroker(
+        positions=[
+            {"instrument_token": "NSE_FO|PUT26000", "trading_symbol": "NIFTY26D0826000PE",
+             "quantity": 65, "overnight_buy_quantity": 65, "day_buy_quantity": 0},
+        ],
+        orders=[],
+        ltps={"NSE_FO|PUT26000": 350.0},
+    )
+    monkeypatch.setattr(m, "BrokerView", lambda broker: fake)
+
+    res = m.evaluate_cycle("tuesday")
+    assert res["cycle_id"] == "CYCLE-TUE-20261201-20261208"
+    call = res["legs"]["CALL"]
+    put = res["legs"]["PUT"]
+    assert call["status"] == "SOLD"
+    assert call["qty_source"] == "local snapshot entry_qty (fallback)"
+    assert call["sold_source"] == "local snapshot"
+    assert call["realised"] == pytest.approx((278.0 - 254.95) * 65, abs=0.01)
+    assert put["status"] == "OPEN"
+    assert put["unrealised"] == pytest.approx((350.0 - 260.00) * 65, abs=0.01)
+    plan = m.plan_profit_exit(res, 20.0)
+    assert plan["action"] == "square_off"
+    assert [s["leg"] for s in plan["sequence"]] == ["PUT"]
+
