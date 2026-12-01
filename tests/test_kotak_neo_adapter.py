@@ -590,3 +590,40 @@ class TestKotakNeoInstrumentMasterAndPayload:
         # 2026-03-30 is Monday (shifted from Tuesday 2026-03-31) -> still March monthly expiry
         assert is_monthly_expiry(date(2026, 3, 30)) is True
         assert format_kotak_trading_symbol(date(2026, 3, 30), 25000, "CE") == "NIFTY26MAR25000CE"
+
+    @patch("requests.get")
+    def test_endpoint_hydrates_base_url_before_first_request(self, mock_get):
+        mock_redis = MagicMock()
+        mock_redis.get.return_value = json.dumps({
+            "token": "live_tok",
+            "sid": "hydrated_sid_999",
+            "base_url": "https://cis-dc.kotaksecurities.com/",
+        })
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"stat": "Ok", "data": []}
+        mock_get.return_value = mock_resp
+
+        fresh_adapter = KotakNeoAdapter(consumer_key="ckey")
+        with patch("config.get_redis_client", return_value=mock_redis):
+            fresh_adapter.fetch_positions("live_tok")
+
+        called_url = mock_get.call_args.args[0]
+        assert called_url == "https://cis-dc.kotaksecurities.com/quick/user/positions"
+        assert mock_get.call_args.kwargs["headers"]["Sid"] == "hydrated_sid_999"
+
+    def test_contract_cache_isolates_mock_and_live(self):
+        from common.kotak_neo_adapter import _KOTAK_CONTRACT_CACHE, resolve_kotak_option_contract
+
+        _KOTAK_CONTRACT_CACHE.clear()
+        try:
+            mock_contract = resolve_kotak_option_contract("2026-12-08", 26100, "CE", token=MOCK_TOKEN)
+            assert mock_contract["instrument_token"] == "MOCK_KOTAK_26100_CE"
+
+            with patch("common.kotak_neo_adapter.lookup_kotak_fno_token", return_value="48123") as mock_lookup:
+                live_contract = resolve_kotak_option_contract("2026-12-08", 26100, "CE", token="live_tok")
+
+            mock_lookup.assert_called_once()
+            assert live_contract["instrument_token"] == "48123"
+        finally:
+            _KOTAK_CONTRACT_CACHE.clear()

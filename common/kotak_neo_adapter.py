@@ -163,7 +163,17 @@ def resolve_kotak_option_contract(
     Resolve Kotak Neo option contract details for paired MARKET BUY orders.
     Returns normalized contract dictionary compatible with entry_order_manager.
     """
-    cache_key = (str(expiry_str).upper(), int(strike), option_type.upper())
+    is_mock = (
+        token == MOCK_TOKEN
+        or os.getenv("TEST_MODE") == "true"
+        or os.getenv("MOCK_BROKER") == "true"
+    )
+    cache_key = (
+        "MOCK" if is_mock else "LIVE",
+        str(expiry_str).upper(),
+        int(strike),
+        option_type.upper(),
+    )
     if cache_key in _KOTAK_CONTRACT_CACHE:
         return _KOTAK_CONTRACT_CACHE[cache_key].copy()
 
@@ -173,12 +183,6 @@ def resolve_kotak_option_contract(
         option_type=option_type,
         is_monthly=is_monthly,
         underlying=underlying,
-    )
-
-    is_mock = (
-        token == MOCK_TOKEN
-        or os.getenv("TEST_MODE") == "true"
-        or os.getenv("MOCK_BROKER") == "true"
     )
     if is_mock:
         tok = f"MOCK_KOTAK_{strike}_{option_type.upper()}"
@@ -424,6 +428,12 @@ class KotakNeoAdapter(BrokerAdapter):
 
         return headers
 
+    def _endpoint(self, path: str, token: str) -> str:
+        """Ensure base_url and sid are hydrated before constructing an API URL."""
+        if token != MOCK_TOKEN and not self.sid:
+            self._hydrate_session_context()
+        return f"{self.base_url}{path}"
+
     def _apply_session_payload(self, raw_str: str) -> Optional[str]:
         """Parse Kotak session JSON or raw token string and update self.sid / self.base_url."""
         raw_str = str(raw_str or "").strip()
@@ -519,13 +529,13 @@ class KotakNeoAdapter(BrokerAdapter):
         if token == MOCK_TOKEN:
             return {"stat": "Ok", "stCode": 200, "data": []}
 
-        url = f"{self.base_url}/quick/user/positions"
+        url = self._endpoint("/quick/user/positions", token)
         headers = self._headers(token, content_type="application/json")
         try:
             resp = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
             # If 404, fallback to alternative endpoint path
             if resp.status_code == 404:
-                alt_url = f"{self.base_url}/Orders/2.0/quick/user/positions"
+                alt_url = self._endpoint("/Orders/2.0/quick/user/positions", token)
                 resp = requests.get(alt_url, headers=headers, timeout=REQUEST_TIMEOUT)
         except requests.exceptions.RequestException as e:
             raise RuntimeError(f"Kotak positions network error: {e}")
@@ -609,7 +619,7 @@ class KotakNeoAdapter(BrokerAdapter):
         if token == MOCK_TOKEN:
             return []
 
-        url = f"{self.base_url}/quick/user/orders"
+        url = self._endpoint("/quick/user/orders", token)
         headers = self._headers(token, content_type="application/json")
         try:
             resp = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
@@ -747,7 +757,7 @@ class KotakNeoAdapter(BrokerAdapter):
             mock_funds = os.getenv("MOCK_AVAILABLE_FUNDS")
             return float(mock_funds) if mock_funds is not None else 500000.0
 
-        url = f"{self.base_url}/quick/user/limits"
+        url = self._endpoint("/quick/user/limits", token)
         payload = {"seg": "ALL", "exch": "ALL", "prod": "ALL"}
         headers = self._headers(token, content_type="application/x-www-form-urlencoded")
         try:
@@ -781,7 +791,7 @@ class KotakNeoAdapter(BrokerAdapter):
 
     def fetch_fno_master(self, token: str) -> Dict[str, str]:
         """Download the daily F&O instrument master and return {trading_symbol: instrument_key}."""
-        url = f"{self.base_url}{KOTAK_MASTER_PATH}"
+        url = self._endpoint(KOTAK_MASTER_PATH, token)
         try:
             resp = requests.get(url, headers=self._headers(token, content_type="application/json"), timeout=REQUEST_TIMEOUT)
         except requests.exceptions.RequestException as exc:
@@ -838,7 +848,7 @@ class KotakNeoAdapter(BrokerAdapter):
                 "response": {"stat": "Ok", "stCode": 200, "result": {"nOrdNo": mock_oid}},
             }
 
-        url = f"{self.base_url}/quick/order/rule/ms/place"
+        url = self._endpoint("/quick/order/rule/ms/place", token)
         return self._post_order_request(url, token, payload, action_name, jdata=True)
 
     def fetch_ltp(
@@ -859,7 +869,7 @@ class KotakNeoAdapter(BrokerAdapter):
         if quote_id.upper().startswith("NIFTY") and trading_symbol:
             quote_id = str(trading_symbol)
 
-        url = f"{self.base_url}/script-details/1.0/quotes/neosymbol/{segment}|{quote_id}/all"
+        url = self._endpoint(f"/script-details/1.0/quotes/neosymbol/{segment}|{quote_id}/all", token)
         headers = self._headers(token, content_type="application/json")
         try:
             resp = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
@@ -930,7 +940,7 @@ class KotakNeoAdapter(BrokerAdapter):
                 "response": {"stat": "Ok", "stCode": 200, "result": {"nOrdNo": mock_oid}},
             }
 
-        url = f"{self.base_url}/quick/order/rule/ms/place"
+        url = self._endpoint("/quick/order/rule/ms/place", token)
         return self._post_order_request(url, token, payload, "place", jdata=True)
 
     def place_exit_order_market(
@@ -968,7 +978,7 @@ class KotakNeoAdapter(BrokerAdapter):
                 "response": {"stat": "Ok", "stCode": 200, "result": {"nOrdNo": mock_oid}},
             }
 
-        url = f"{self.base_url}/quick/order/rule/ms/place"
+        url = self._endpoint("/quick/order/rule/ms/place", token)
         return self._post_order_request(url, token, payload, "place_market", jdata=True)
 
     def modify_exit_order_slm(
@@ -1013,7 +1023,7 @@ class KotakNeoAdapter(BrokerAdapter):
                 "response": {"stat": "Ok", "stCode": 200, "result": {"nOrdNo": oid}},
             }
 
-        url = f"{self.base_url}/quick/order/vr/modify"
+        url = self._endpoint("/quick/order/vr/modify", token)
         return self._post_order_request(url, token, payload, "modify")
 
     def cancel_order(
@@ -1037,7 +1047,7 @@ class KotakNeoAdapter(BrokerAdapter):
                 "response": {"stat": "Ok", "stCode": 200},
             }
 
-        url = f"{self.base_url}/quick/order/cancel"
+        url = self._endpoint("/quick/order/cancel", token)
         result: Dict[str, Any] = {"action": "cancel", "order_id": str(order_id)}
         try:
             resp = requests.post(
