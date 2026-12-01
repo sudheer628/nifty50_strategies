@@ -96,7 +96,7 @@ from common.fsm_strategy import (
     fetch_option_surface_iv,
 )
 
-from common.profit_monitor import evaluate_peak_profit
+from common.profit_monitor import calculate_effective_strangle_pnl, evaluate_peak_profit
 
 # IST timezone (used for business-logic decisions: market hours,
 # Tuesday detection, expiry resolution).
@@ -1038,14 +1038,14 @@ def collect_once(force_static: bool = False, force_entry: bool = False, dry_run:
             fsm_state=updated_fsm.get("state"),
             fsm_total_gainloss=updated_fsm.get("total_gainloss"),
         )
-        cost = (call_buy_price or 0.0) + (put_buy_price or 0.0)
-        curr_pnl_pts = round((call_ltp - (call_buy_price or call_ltp)) + (put_ltp - (put_buy_price or put_ltp)), 2)
-        curr_pnl_pct = round((curr_pnl_pts / cost) * 100.0, 2) if cost > 0 else 0.0
+        curr_pnl = calculate_effective_strangle_pnl(
+            latest_snapshot, call_buy_price, call_ltp, put_buy_price, put_ltp
+        )
         logger.info(
             "  [PEAK MONITOR] %s (Current: %+0.2f%% / %+0.2f pts | Peak: %+0.2f%% / %+0.2f pts | Alerts Today: %d)",
             peak_msg,
-            curr_pnl_pct,
-            curr_pnl_pts,
+            curr_pnl["combined_pnl_pct"],
+            curr_pnl["combined_pnl_pts"],
             peak_state.get("peak_pnl_pct", 0.0),
             peak_state.get("peak_pnl_pts", 0.0),
             peak_state.get("alerts_sent_today", 0),

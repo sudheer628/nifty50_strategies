@@ -25,7 +25,7 @@ from common.calendar_utils import check_nse_holiday, is_thursday_strategy_active
 from common.expiry import format_expiry_angelone
 from common.storage import load_active_snapshot
 from common.angelone_client import get_nifty_spot, get_nifty_option_chain
-from common.profit_monitor import evaluate_peak_profit
+from common.profit_monitor import calculate_effective_strangle_pnl, evaluate_peak_profit
 
 IST = pytz.timezone("Asia/Kolkata")
 MARKET_OPEN = dtime(9, 15)
@@ -162,16 +162,16 @@ def monitor_once(force: bool = False, no_alert: bool = False, no_email: bool = F
 
         peak_state, alert_triggered, peak_msg = evaluate_peak_profit(**eval_kwargs)
 
-        total_cost = call_buy + put_buy
-        curr_pnl_pts = round((call_ltp - call_buy) + (put_ltp - put_buy), 2)
-        curr_pnl_pct = round((curr_pnl_pts / total_cost) * 100.0, 2) if total_cost > 0 else 0.0
+        curr_pnl = calculate_effective_strangle_pnl(
+            snapshot, call_buy, call_ltp, put_buy, put_ltp
+        )
 
         logger.info(
             "%s %s (Current: %+0.2f%% / %+0.2f pts | Peak: %+0.2f%% / %+0.2f pts | Alerts Today: %d)",
             log_prefix,
             peak_msg,
-            curr_pnl_pct,
-            curr_pnl_pts,
+            curr_pnl["combined_pnl_pct"],
+            curr_pnl["combined_pnl_pts"],
             peak_state.get("peak_pnl_pct", 0.0),
             peak_state.get("peak_pnl_pts", 0.0),
             peak_state.get("alerts_sent_today", 0),

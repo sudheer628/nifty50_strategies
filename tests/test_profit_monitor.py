@@ -1061,6 +1061,30 @@ class ProfitMonitorTests(unittest.TestCase):
         self.assertIn("closed", reason)
         self.assertTrue(has_peak_alert_dispatched(cycle_id, track), "Closed cycle must seed dispatched alert to SQLite!")
 
+    def test_effective_strangle_pnl_uses_closed_leg_exit_price(self):
+        """Closed legs honor exit_price rather than fluctuating live option LTP."""
+        from common.profit_monitor import calculate_effective_strangle_pnl
+
+        snapshot = {
+            "alpha_fsm": {
+                "call_leg": {"status": "MANUAL_CLOSED", "exit_price": 278.0},
+                "put_leg": {"status": "ACTIVE", "exit_price": None},
+            }
+        }
+        pnl = calculate_effective_strangle_pnl(
+            snapshot=snapshot,
+            call_buy=254.95,
+            call_ltp=266.55,
+            put_buy=260.0,
+            put_ltp=215.70,
+        )
+        self.assertTrue(pnl["call_is_closed"])
+        self.assertFalse(pnl["put_is_closed"])
+        self.assertFalse(pnl["both_legs_active"])
+        self.assertEqual(pnl["call_pnl_pts"], 23.05)
+        self.assertEqual(pnl["put_pnl_pts"], -44.30)
+        self.assertEqual(pnl["combined_pnl_pts"], -21.25)
+        self.assertEqual(pnl["combined_pnl_pct"], -4.13)
 
 
 if __name__ == "__main__":

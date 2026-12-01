@@ -225,6 +225,58 @@ def calculate_strangle_pnl(
     }
 
 
+def calculate_effective_strangle_pnl(
+    snapshot: Optional[Dict[str, Any]],
+    call_buy: Optional[float],
+    call_ltp: float,
+    put_buy: Optional[float],
+    put_ltp: float,
+    lot_size: int = NIFTY_LOT_SIZE,
+) -> Dict[str, Any]:
+    """
+    Calculate strangle P&L honoring realized exit_price for any closed Alpha FSM leg.
+
+    For closed legs (exit_price recorded or CLOSED in status/state), uses exit_price
+    instead of live option LTP so portfolio P&L reflects locked-in leg returns.
+    """
+    alpha_fsm = (snapshot or {}).get("alpha_fsm") or {}
+    call_leg_data = alpha_fsm.get("call_leg") or {}
+    put_leg_data = alpha_fsm.get("put_leg") or {}
+
+    call_raw_status = f"{call_leg_data.get('status', '')} {call_leg_data.get('state', '')}".upper()
+    put_raw_status = f"{put_leg_data.get('status', '')} {put_leg_data.get('state', '')}".upper()
+
+    call_is_closed = bool(call_leg_data.get("exit_price") is not None or "CLOSED" in call_raw_status)
+    put_is_closed = bool(put_leg_data.get("exit_price") is not None or "CLOSED" in put_raw_status)
+    call_is_active = (call_leg_data.get("status") == "ACTIVE") and (call_leg_data.get("exit_price") is None) and (not call_is_closed)
+    put_is_active = (put_leg_data.get("status") == "ACTIVE") and (put_leg_data.get("exit_price") is None) and (not put_is_closed)
+
+    effective_call_ltp = (
+        float(call_leg_data["exit_price"])
+        if call_is_closed and call_leg_data.get("exit_price") is not None
+        else call_ltp
+    )
+    effective_put_ltp = (
+        float(put_leg_data["exit_price"])
+        if put_is_closed and put_leg_data.get("exit_price") is not None
+        else put_ltp
+    )
+
+    eff_call_buy = float(call_buy) if call_buy is not None else float(effective_call_ltp)
+    eff_put_buy = float(put_buy) if put_buy is not None else float(effective_put_ltp)
+    pnl = calculate_strangle_pnl(eff_call_buy, effective_call_ltp, eff_put_buy, effective_put_ltp, lot_size=lot_size)
+    return {
+        **pnl,
+        "call_is_closed": call_is_closed,
+        "put_is_closed": put_is_closed,
+        "call_is_active": call_is_active,
+        "put_is_active": put_is_active,
+        "both_legs_active": call_is_active and put_is_active,
+        "effective_call_ltp": effective_call_ltp,
+        "effective_put_ltp": effective_put_ltp,
+    }
+
+
 def evaluate_peak_profit(
     snapshot: Dict[str, Any],
     nifty_ltp: float,
@@ -296,26 +348,24 @@ def evaluate_peak_profit(
     if call_buy is None or put_buy is None:
         return peak_state, False, "Buy prices not locked yet"
 
-    alpha_fsm = snapshot.get("alpha_fsm") or {}
-    call_leg_data = alpha_fsm.get("call_leg") or {}
-    put_leg_data = alpha_fsm.get("put_leg") or {}
-
-    call_raw_status = f"{call_leg_data.get('status', '')} {call_leg_data.get('state', '')}".upper()
-    put_raw_status = f"{put_leg_data.get('status', '')} {put_leg_data.get('state', '')}".upper()
-
-    call_is_closed = bool(call_leg_data.get("exit_price") is not None or "CLOSED" in call_raw_status)
-    put_is_closed = bool(put_leg_data.get("exit_price") is not None or "CLOSED" in put_raw_status)
-    call_is_active = (call_leg_data.get("status") == "ACTIVE") and (call_leg_data.get("exit_price") is None) and (not call_is_closed)
-    put_is_active = (put_leg_data.get("status") == "ACTIVE") and (put_leg_data.get("exit_price") is None) and (not put_is_closed)
-    both_legs_active = call_is_active and put_is_active
-
-    effective_call_ltp = float(call_leg_data["exit_price"]) if call_is_closed and call_leg_data.get("exit_price") is not None else call_ltp
-    effective_put_ltp = float(put_leg_data["exit_price"]) if put_is_closed and put_leg_data.get("exit_price") is not None else put_ltp
-
-    pnl = calculate_strangle_pnl(call_buy, effective_call_ltp, put_buy, effective_put_ltp)
-    combined_pnl_pts = pnl["combined_pnl_pts"]
-    combined_pnl_pct = pnl["combined_pnl_pct"]
-    combined_pnl_inr = pnl["combined_pnl_inr"]
+    eff = calculate_effective_strangle_pnl(
+        snapshot=snapshot,
+        call_buy=call_buy,
+        call_ltp=call_ltp,
+        put_buy=put_buy,
+        put_ltp=put_ltp,
+    )
+    call_is_closed = eff["call_is_closed"]
+    put_is_closed = eff["put_is_closed"]
+    call_is_active = eff["call_is_active"]
+    put_is_active = eff["put_is_active"]
+    both_legs_active = eff["both_legs_active"]
+    effective_call_ltp = eff["effective_call_ltp"]
+    effective_put_ltp = eff["effective_put_ltp"]
+    pnl = eff
+    combined_pnl_pts = eff["combined_pnl_pts"]
+    combined_pnl_pct = eff["combined_pnl_pct"]
+    combined_pnl_inr = eff["combined_pnl_inr"]
 
     peak_state = snapshot.get("peak_profit")
     cycle_id = snapshot.get("cycle_id")
