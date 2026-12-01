@@ -16,7 +16,6 @@ import csv
 import io
 import json
 import logging
-import math
 import os
 import re
 import tempfile
@@ -40,7 +39,6 @@ logger = logging.getLogger("kotak_neo_adapter")
 
 DEFAULT_KOTAK_BASE_URL = "https://gw-napi.kotaksecurities.com"
 DEFAULT_KOTAK_REDIS_KEY = "kotak_access_token"
-DEFAULT_STOP_LIMIT_BUFFER_PCT = 2.0
 NEO_FIN_KEY = "neotradeapi"
 
 # NSE Weekly Option Month Code Mapping: Jan-Sep -> 1-9, Oct -> O, Nov -> N, Dec -> D
@@ -303,31 +301,6 @@ def lookup_kotak_fno_token(trading_symbol: str, token: str) -> str:
         raise RuntimeError(f"Kotak F&O master has no instrument key for {sym}")
     _KOTAK_MASTER_MEM[sym] = mapping[sym]
     return mapping[sym]
-
-
-def _resolve_stop_limit_buffer_pct() -> float:
-    """Resolve stop-loss limit buffer percentage (Redis -> .env -> 2.0%)."""
-    try:
-        from config import get_config_float
-        val = get_config_float("KOTAK_STOP_LIMIT_BUFFER_PCT", DEFAULT_STOP_LIMIT_BUFFER_PCT)
-    except Exception:
-        try:
-            val = float(os.getenv("KOTAK_STOP_LIMIT_BUFFER_PCT", str(DEFAULT_STOP_LIMIT_BUFFER_PCT)))
-        except (TypeError, ValueError):
-            val = DEFAULT_STOP_LIMIT_BUFFER_PCT
-    return max(0.0, float(val))
-
-
-def _compute_stop_limit_price(trigger_price: float, buffer_pct: Optional[float] = None) -> float:
-    """
-    Compute protective SL limit price (trigger minus buffer, floored to 0.05 tick).
-    Matches scalper-pro/app/positions.py::_stop_limit_price for Kotak options RMS.
-    """
-    trig = float(trigger_price)
-    buf = _resolve_stop_limit_buffer_pct() if buffer_pct is None else max(0.0, float(buffer_pct))
-    raw = trig * (1.0 - buf / 100.0)
-    limit = math.floor(raw / 0.05 + 1e-9) * 0.05
-    return round(max(0.05, min(limit, trig)), 2)
 
 
 def build_jdata_payload(
@@ -905,14 +878,8 @@ class KotakNeoAdapter(BrokerAdapter):
         product: Optional[str] = None,
         tag: str = "AUTO-EXIT",
     ) -> Dict[str, Any]:
-        """
-        Place a protective stop-loss SELL order via Kotak Neo API.
-        Kotak RMS blocks SL-M on options ("STOP LOSS MARKET ORDER NOT ALLOWED IN OPTIONS"),
-        so this submits a Stop-Loss Limit ('SL') order with a protective limit buffer below trigger
-        (matching scalper-pro).
-        """
+        """Place a protective SL-M SELL order via Kotak Neo API (matches Upstox SL-M behavior)."""
         trigger_price = round_to_tick(trigger_price)
-        limit_price = _compute_stop_limit_price(trigger_price)
         sym = (
             position.get("tradingsymbol")
             or position.get("trading_symbol")
@@ -923,11 +890,10 @@ class KotakNeoAdapter(BrokerAdapter):
         instrument_key = str(position.get("instrument_token") or position.get("symboltoken") or position.get("tok") or "")
         if token != MOCK_TOKEN and not instrument_key:
             return {"action": "place", "success": False, "order_id": None,
-                    "error": f"Kotak SL blocked: no instrument key for {sym}"}
+                    "error": f"Kotak SL-M blocked: no instrument key for {sym}"}
         payload = build_jdata_payload(
             transaction_type="S", instrument_key=instrument_key, trading_symbol=str(sym),
-            quantity=target_qty, product=prod, price_type="SL",
-            price=limit_price, trigger_price=trigger_price,
+            quantity=target_qty, product=prod, price_type="SL-M", trigger_price=trigger_price,
         )
 
         if token == MOCK_TOKEN:
@@ -989,9 +955,8 @@ class KotakNeoAdapter(BrokerAdapter):
         trigger_price: float,
         tag: str = "AUTO-EXIT",
     ) -> Dict[str, Any]:
-        """Modify an existing protective stop-loss (SL) order trigger price, limit price, and quantity."""
+        """Modify an existing SL-M order trigger price and quantity."""
         trigger_price = round_to_tick(trigger_price)
-        limit_price = _compute_stop_limit_price(trigger_price)
         total_qty = order_filled_quantity(order) + target_qty
         oid = str(
             order.get("order_id")
@@ -1003,8 +968,8 @@ class KotakNeoAdapter(BrokerAdapter):
 
         payload = {
             "no": oid,
-            "pr": f"{limit_price:.2f}",
-            "pt": "SL",
+            "pr": "0",
+            "pt": "SL-M",
             "qt": str(int(total_qty)),
             "tp": f"{trigger_price:.2f}",
             "vd": "DAY",

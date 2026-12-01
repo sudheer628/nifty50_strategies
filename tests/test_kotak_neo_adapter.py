@@ -322,8 +322,8 @@ class TestKotakNeoOrderMutations:
         assert result["success"] is True
         assert result["order_id"] == "241106999901"
         assert result["request"]["tp"] == "120.05"
-        assert result["request"]["pr"] == "117.60"
-        assert result["request"]["pt"] == "SL"
+        assert result["request"]["pr"] == "0"
+        assert result["request"]["pt"] == "SL-M"
         assert result["request"]["tt"] == "S"
         assert result["request"]["es"] == "nse_fo"
         assert result["request"]["dq"] == "0"
@@ -391,8 +391,8 @@ class TestKotakNeoOrderMutations:
         assert result["order_id"] == "241106999901"
         assert result["request"]["no"] == "241106999901"
         assert result["request"]["tp"] == "135.50"
-        assert result["request"]["pr"] == "132.75"
-        assert result["request"]["pt"] == "SL"
+        assert result["request"]["pr"] == "0"
+        assert result["request"]["pt"] == "SL-M"
         assert result["request"]["qt"] == "65"
 
     @patch("requests.post")
