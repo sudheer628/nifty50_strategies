@@ -518,7 +518,7 @@ def main() -> int:
     parser.add_argument("--auto-detect", action="store_true", help="Auto-detect executed buy orders from broker order book")
     parser.add_argument("--interactive", action="store_true", help="Force step-by-step interactive wizard mode")
     parser.add_argument("--track", type=str, default="tuesday", choices=["tuesday", "thursday"], help="Strategy track (default: tuesday)")
-    parser.add_argument("--broker", type=str, default="upstox", help="Broker name (default: upstox)")
+    parser.add_argument("--broker", type=str, default=None, help="Broker name (default: track broker from Redis / .env)")
     parser.add_argument("--expiry", type=str, default=None, help="Expiry date YYYY-MM-DD (default: next weekly expiry from start date)")
     parser.add_argument("--start-date", type=str, default=None, help="Strategy start date YYYY-MM-DD (default: today's IST date)")
     parser.add_argument("--call-strike", type=int, default=None, help="Call option strike")
@@ -533,6 +533,9 @@ def main() -> int:
     parser.add_argument("-y", "--yes", action="store_true", help="Bypass interactive confirmation prompt")
 
     args = parser.parse_args()
+    if not args.broker:
+        track_key = "5day_strategy" if args.track == "tuesday" else "3day_strategy"
+        args.broker = get_broker_for_track(track_key)
 
     # Determine default dates (IST)
     start_date = args.start_date or _today_ist().strftime("%Y-%m-%d")

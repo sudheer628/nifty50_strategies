@@ -287,14 +287,16 @@ class TestKotakMarketOrderPlacement:
         assert res["order_id"] == "241106000999"
         assert res["broker"] == "kotak"
 
-        # Verify request body parameters
+        # Verify request body parameters (matching scalper-pro Kotak Neo v2 jData)
         called_args, called_kwargs = mock_post.call_args
         data = json.loads(called_kwargs.get("data", {})["jData"])
-        assert data["tg"] == "BUY"  # BUY
+        assert data["tt"] == "B"    # BUY
         assert data["pt"] == "MKT"  # MARKET
         assert data["pc"] == "NRML"
-        assert data["ex"] == "NFO"
-        assert data["tk"] == contract["instrument_token"]
+        assert data["es"] == "nse_fo"
+        assert data["dq"] == "0"
+        assert data["pr"] == "0"
+        assert data["tp"] == "0"
         assert data["ts"] == "NIFTY26N0624500CE"
         assert data["qt"] == "65"
 
@@ -522,3 +524,116 @@ class TestCollectorKotakRouting:
         assert res["success"] is True
         assert res["broker"] == "kotak"
         assert res["call_buy_price"] == 160.00
+
+    def _assert_collector_passes_kotak_token(self, tmp_path, mod, today_dt, snap_attr, snap_name,
+                                              db_attr, db_name):
+        """Run a mocked collector entry under Kotak broker and verify resolve_kotak_option_contract gets token."""
+        from contextlib import ExitStack
+        from common.entry_gate import EntryGateResult
+
+        gate = EntryGateResult(
+            should_enter=True, status="CLEARED", defer_reason="ok",
+            iv_slope=0.1, current_iv=13.5, vwap_distance=0.05, adx_14=22.0,
+            opening_range=25.0, evaluated_at_ist="09:32:00",
+        )
+        seen_tokens = []
+
+        def fake_resolve(exp, strike, opt, token=None, **kw):
+            seen_tokens.append((opt, token))
+            return {
+                "instrument_token": f"TOK_{strike}_{opt}",
+                "trading_symbol": f"NIFTY26D08{strike}{opt}",
+                "strike": strike, "option_type": opt, "product": "NRML",
+            }
+
+        with ExitStack() as st:
+            st.enter_context(patch.object(mod, "_today_ist", return_value=today_dt))
+            st.enter_context(patch.object(mod, "check_nse_holiday", return_value=False))
+            st.enter_context(patch.object(mod, "is_strategy_closing_day", return_value=False))
+            st.enter_context(patch.object(mod, "load_active_snapshot", return_value={}))
+            st.enter_context(patch.object(mod, snap_attr, str(tmp_path / snap_name)))
+            st.enter_context(patch("common.unified_strategy_store.ACTIVE_STRATEGIES_JSON", str(tmp_path / "active_strategies.json")))
+            st.enter_context(patch("common.unified_strategy_store.sync_active_cycles_to_mongodb"))
+            st.enter_context(patch("common.unified_strategy_store.reset_cycle_live_logs_in_mongodb"))
+            st.enter_context(patch.object(mod, db_attr, return_value=str(tmp_path / db_name)))
+            st.enter_context(patch.object(mod, "get_nifty_spot", return_value={"ltp": 25909.0, "open": 25900.0, "close": 25880.0}))
+            st.enter_context(patch.object(mod, "get_nifty_option_chain", return_value={"call": {"ltp": 250.0}, "put": {"ltp": 260.0}}))
+            st.enter_context(patch.object(mod, "evaluate_entry_gate", return_value=gate))
+            st.enter_context(patch.object(mod, "save_active_snapshot"))
+            st.enter_context(patch.object(mod, "insert_buy_snapshot"))
+            st.enter_context(patch.object(mod, "insert_record"))
+            st.enter_context(patch.object(mod, "evaluate_peak_profit", return_value=({}, False, "ok")))
+            st.enter_context(patch("config.get_broker_for_track", return_value="kotak"))
+            st.enter_context(patch("config.get_config_bool", return_value=True))
+            st.enter_context(patch("config.get_entry_qty_for_track", return_value=65))
+            st.enter_context(patch("common.entry_order_manager.get_broker_token", return_value="kotak_live_tok"))
+            st.enter_context(patch("common.kotak_neo_adapter.resolve_kotak_option_contract", side_effect=fake_resolve))
+            st.enter_context(patch("common.entry_order_manager.check_duplicate_entry_guard", return_value=(False, "Clean")))
+            st.enter_context(patch("common.entry_order_manager.execute_paired_market_buy", return_value={
+                "success": True, "status": "FILLED", "broker": "kotak",
+                "call_buy_price": 250.0, "put_buy_price": 260.0,
+                "call_order_id": "KTK1", "put_order_id": "KTK2",
+            }))
+            ok = mod.collect_once(force_static=False, force_entry=False, dry_run=False, execute_buy=True)
+
+        assert ok is True
+        assert seen_tokens == [("CE", "kotak_live_tok"), ("PE", "kotak_live_tok")]
+
+    def test_weekly_collector_passes_token_to_kotak_contract_lookup(self, tmp_path):
+        """Regression: weekly_option_collector acquires Kotak token before resolve_kotak_option_contract."""
+        import strategies.weekly_option_collector as wc
+        from contextlib import ExitStack
+
+        with ExitStack() as st:
+            st.enter_context(patch.object(wc, "is_tuesday", return_value=True))
+            st.enter_context(patch.object(wc, "is_strategy_start_day", return_value=True))
+            st.enter_context(patch.object(wc, "retry_pending_order_alerts"))
+            st.enter_context(patch.object(wc, "update_active_fsm_state"))
+            st.enter_context(patch("scripts.auto_record_manual_exit.reconcile_broker_positions_with_snapshot"))
+            st.enter_context(patch("config.ACTIVE_SNAPSHOT_FILE", str(tmp_path / "current_week_buy.json")))
+            self._assert_collector_passes_kotak_token(
+                tmp_path, wc, date(2026, 12, 1), "ACTIVE_SNAPSHOT_FILE", "current_week_buy.json",
+                "_ensure_db", "weekly.db",
+            )
+
+    def test_thursday_collector_passes_token_to_kotak_contract_lookup(self, tmp_path):
+        """Regression: thursday_option_collector acquires Kotak token before resolve_kotak_option_contract."""
+        import strategies.thursday_option_collector as tc
+        from contextlib import ExitStack
+
+        with ExitStack() as st:
+            st.enter_context(patch.object(tc, "is_thursday_strategy_active_day", return_value=True))
+            st.enter_context(patch.object(tc, "is_thursday_strategy_start_day", return_value=True))
+            self._assert_collector_passes_kotak_token(
+                tmp_path, tc, date(2026, 12, 3), "THURSDAY_SNAPSHOT_FILE", "current_thursday_buy.json",
+                "_ensure_thursday_db", "thursday.db",
+            )
+
+    def test_auto_record_manual_exit_honors_redis_broker(self):
+        """auto_record_manual_exit uses get_broker_for_track (Redis -> .env) when snapshot lacks broker."""
+        from scripts.auto_record_manual_exit import reconcile_broker_positions_with_snapshot
+
+        snap = {
+            "cycle_id": "CYCLE-TUE-20261201",
+            "week_start_date": "20261201",
+            "expiry_date": "20261208",
+            "call_strike": 25900,
+            "put_strike": 26000,
+            "alpha_fsm": {
+                "call_leg": {"status": "ACTIVE"},
+                "put_leg": {"status": "ACTIVE"},
+            },
+        }
+        mock_redis = MagicMock()
+        with patch("scripts.auto_record_manual_exit.load_active_snapshot", return_value=snap), \
+             patch("scripts.auto_record_manual_exit.get_broker_for_track", return_value="kotak"), \
+             patch("common.entry_order_manager.get_broker_token", return_value=MOCK_TOKEN), \
+             patch("common.broker_adapters.get_broker_adapter") as mock_get_ad:
+            mock_ad = MagicMock()
+            mock_ad.fetch_positions.return_value = {"stat": "Ok", "data": []}
+            mock_ad.fetch_order_book.return_value = []
+            mock_get_ad.return_value = mock_ad
+            res = reconcile_broker_positions_with_snapshot("5day_strategy", redis_client=mock_redis, dry_run=True)
+        assert res["broker"] == "kotak"
+        mock_get_ad.assert_called_with("kotak")
+

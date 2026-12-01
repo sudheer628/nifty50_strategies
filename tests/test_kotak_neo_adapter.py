@@ -321,11 +321,13 @@ class TestKotakNeoOrderMutations:
 
         assert result["success"] is True
         assert result["order_id"] == "241106999901"
-        assert result["request"]["sp"] == "120.05"
-        assert result["request"]["pt"] == "SL-M"
-        assert result["request"]["tg"] == "SELL"
-        assert result["request"]["ex"] == "NFO"
-        assert result["request"]["tk"] == "53750"
+        assert result["request"]["tp"] == "120.05"
+        assert result["request"]["pr"] == "117.60"
+        assert result["request"]["pt"] == "SL"
+        assert result["request"]["tt"] == "S"
+        assert result["request"]["es"] == "nse_fo"
+        assert result["request"]["dq"] == "0"
+        assert result["request"]["ts"] == "NIFTY26N0624500CE"
         assert result["request"]["qt"] == "65"
 
     @patch("requests.post")
@@ -354,8 +356,11 @@ class TestKotakNeoOrderMutations:
         assert result["success"] is True
         assert result["order_id"] == "241106999902"
         assert result["request"]["pt"] == "MKT"
-        assert result["request"]["sp"] == "0.0"
-        assert result["request"]["tg"] == "SELL"
+        assert result["request"]["pr"] == "0"
+        assert result["request"]["tp"] == "0"
+        assert result["request"]["tt"] == "S"
+        assert result["request"]["es"] == "nse_fo"
+        assert result["request"]["dq"] == "0"
 
     @patch("requests.post")
     def test_modify_exit_order_slm(self, mock_post, adapter):
@@ -386,7 +391,8 @@ class TestKotakNeoOrderMutations:
         assert result["order_id"] == "241106999901"
         assert result["request"]["no"] == "241106999901"
         assert result["request"]["tp"] == "135.50"
-        assert result["request"]["pt"] == "SL-M"
+        assert result["request"]["pr"] == "132.75"
+        assert result["request"]["pt"] == "SL"
         assert result["request"]["qt"] == "65"
 
     @patch("requests.post")
@@ -403,8 +409,9 @@ class TestKotakNeoOrderMutations:
         result = adapter.cancel_order("valid_token", "241106999901")
         assert result["success"] is True
         assert result["order_id"] == "241106999901"
-        assert mock_post.call_args[1]["data"]["on"] == "241106999901"
-        assert mock_post.call_args[1]["data"]["am"] == "NO"
+        jdata = json.loads(mock_post.call_args[1]["data"]["jData"])
+        assert jdata["on"] == "241106999901"
+        assert jdata["am"] == "NO"
 
 
 class TestKotakNeoProductAndFactory:
@@ -461,6 +468,8 @@ class TestKotakNeoReliability:
         long_pos, _ = parse_positions(adapter.fetch_positions("valid_token"))
         assert len(long_pos) == 1
         assert long_pos[0]["quantity"] == 65.0
+        assert long_pos[0]["overnight_buy_quantity"] == 65.0
+        assert long_pos[0]["day_buy_quantity"] == 0.0
 
     @patch("requests.post")
     def test_order_network_error_is_flagged_unknown_state(self, mock_post, adapter):
@@ -512,9 +521,10 @@ class TestKotakNeoInstrumentMasterAndPayload:
         from common.kotak_neo_adapter import build_jdata_payload
         p = build_jdata_payload(transaction_type="BUY", instrument_key="54231", trading_symbol="NIFTY26NOV26000CE",
                                 quantity=15, product="NRML", price_type="MKT")
-        assert p["tg"] == "BUY" and p["tk"] == "54231" and p["ts"] == "NIFTY26NOV26000CE"
-        assert p["ex"] == "NFO" and p["pc"] == "NRML" and p["qt"] == "15" and p["pt"] == "MKT"
-        assert set(p) == {"am","as","co","ig","mp","os","pf","pm","pr","pt","qt","rt","sb","sp","st","tg","tk","ts","tt","ex","pc","fi"}
+        assert p["tt"] == "B" and p["ts"] == "NIFTY26NOV26000CE"
+        assert p["es"] == "nse_fo" and p["pc"] == "NRML" and p["qt"] == "15" and p["pt"] == "MKT"
+        assert p["dq"] == "0" and p["pr"] == "0" and p["tp"] == "0"
+        assert set(p) == {"am", "dq", "es", "mp", "pc", "pf", "pr", "pt", "qt", "rt", "tp", "ts", "tt"}
 
     @patch("requests.post")
     def test_exit_blocked_without_instrument_key(self, mock_post, adapter):
@@ -531,4 +541,52 @@ class TestKotakNeoInstrumentMasterAndPayload:
         adapter.place_exit_order_market("valid_token", {"tradingsymbol": "NIFTY26N0924500PE", "instrument_token": "40004"}, 65)
         data = mock_post.call_args.kwargs["data"]
         assert list(data.keys()) == ["jData"]
-        assert json.loads(data["jData"])["tk"] == "40004"
+        jdata = json.loads(data["jData"])
+        assert jdata["ts"] == "NIFTY26N0924500PE"
+        assert jdata["tt"] == "S"
+        assert jdata["es"] == "nse_fo"
+
+    def test_headers_auto_hydrate_sid_and_base_url_from_redis(self):
+        mock_redis = MagicMock()
+        mock_redis.get.return_value = json.dumps({
+            "token": "live_tok",
+            "sid": "hydrated_sid_789",
+            "base_url": "https://mis-dc.kotaksecurities.com/",
+        })
+        fresh_adapter = KotakNeoAdapter(consumer_key="ckey")
+        with patch("config.get_redis_client", return_value=mock_redis):
+            hdrs = fresh_adapter._headers("live_tok")
+        assert hdrs["Sid"] == "hydrated_sid_789"
+        assert hdrs["Authorization"] == "ckey"
+        assert fresh_adapter.base_url == "https://mis-dc.kotaksecurities.com"
+
+    @patch("requests.get")
+    def test_fetch_order_book_normalizes_stoploss_limit(self, mock_get, adapter):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "stat": "Ok",
+            "data": [{
+                "nOrdNo": "261201001", "tok": "40004", "trdSym": "NIFTY26N0924500PE",
+                "ordSt": "trigger_pending", "trnsTp": "S", "ordType": "SL",
+                "qty": "65", "fldQty": "0", "trgPrc": "174.40", "prc": "170.90", "prod": "NRML",
+            }],
+        }
+        mock_get.return_value = mock_resp
+        orders = adapter.fetch_order_book("valid_token")
+        assert len(orders) == 1
+        assert orders[0]["order_type"] == "STOPLOSS_LIMIT"
+        assert orders[0]["status"] == "trigger_pending"
+        assert orders[0]["trigger_price"] == 174.40
+
+    def test_find_fno_csv_url_matches_nse_fo_files_paths(self):
+        from common.kotak_neo_adapter import _find_fno_csv_url
+        payload = {"data": {"filesPaths": ["https://gw.example/nse_cm.csv", "https://gw.example/nse_fo.csv"]}}
+        assert _find_fno_csv_url(payload) == "https://gw.example/nse_fo.csv"
+
+    def test_monthly_expiry_monday_holiday_shift(self):
+        from datetime import date
+        from common.kotak_neo_adapter import format_kotak_trading_symbol, is_monthly_expiry
+        # 2026-03-30 is Monday (shifted from Tuesday 2026-03-31) -> still March monthly expiry
+        assert is_monthly_expiry(date(2026, 3, 30)) is True
+        assert format_kotak_trading_symbol(date(2026, 3, 30), 25000, "CE") == "NIFTY26MAR25000CE"

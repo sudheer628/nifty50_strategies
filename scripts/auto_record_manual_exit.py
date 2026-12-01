@@ -523,6 +523,24 @@ def detect_manual_exit_from_position(
     }
 
 
+def _resolve_active_broker(
+    track: str,
+    broker: Optional[str] = None,
+    snap: Optional[Dict[str, Any]] = None,
+    redis_client=None,
+) -> str:
+    """Resolve active broker from explicit arg/snapshot, else Redis-first config, else env default."""
+    if broker or (snap and snap.get("broker")):
+        return (broker or snap.get("broker")).lower().strip()
+    try:
+        return get_broker_for_track(track, redis_client=redis_client)
+    except Exception:
+        return (
+            os.getenv("TUESDAY_BROKER" if track == "5day_strategy" else "THURSDAY_BROKER")
+            or ("upstox" if track == "5day_strategy" else "angelone")
+        ).lower().strip()
+
+
 def reconcile_broker_positions_with_snapshot(
     track: str,
     broker: Optional[str] = None,
@@ -583,7 +601,7 @@ def reconcile_broker_positions_with_snapshot(
         return result
     snap_expiry = snapshot_contracts[0]["expiry"]
 
-    active_broker = (broker or snap.get("broker") or os.getenv("TUESDAY_BROKER" if track == "5day_strategy" else "THURSDAY_BROKER") or ("upstox" if track == "5day_strategy" else "angelone")).lower().strip()
+    active_broker = _resolve_active_broker(track, broker=broker, snap=snap, redis_client=redis_client)
     result["broker"] = active_broker
 
     if active_broker == "paper":
@@ -964,12 +982,7 @@ def check_prior_cycle_open_positions(
             logger.warning("[%s] Could not resolve configured broker for broker-wide check: %s", track, e)
             return False, False, f"Could not resolve configured broker: {e} (fail-closed)"
     else:
-        active_broker = (
-            broker
-            or (snap.get("broker") if snap else None)
-            or os.getenv("TUESDAY_BROKER" if track == "5day_strategy" else "THURSDAY_BROKER")
-            or ("upstox" if track == "5day_strategy" else "angelone")
-        ).lower().strip()
+        active_broker = _resolve_active_broker(track, broker=broker, snap=snap, redis_client=redis_client)
 
     # 1. Fetch broker token (Fail-closed on error)
     try:

@@ -546,9 +546,15 @@ def collect_once(force_static: bool = False, force_entry: bool = False, dry_run:
             if is_live_buy:
                 from config import get_broker_for_track
                 track_broker = get_broker_for_track("5day_strategy")
-                from common.entry_order_manager import execute_paired_market_buy, NIFTY_LOT_SIZE
+                from common.entry_order_manager import (
+                    check_duplicate_entry_guard,
+                    execute_paired_market_buy,
+                    get_broker_token,
+                    NIFTY_LOT_SIZE,
+                )
                 from config import get_entry_qty_for_track
                 qty = get_entry_qty_for_track("5day_strategy")
+                b_token = get_broker_token(track_broker)
                 if track_broker == "upstox":
                     from common.entry_order_manager import resolve_upstox_option_key
                     call_key = resolve_upstox_option_key(expiry_angelone, call_strike, "CE")
@@ -567,15 +573,13 @@ def collect_once(force_static: bool = False, force_entry: bool = False, dry_run:
                     }
                 elif track_broker == "kotak":
                     from common.kotak_neo_adapter import resolve_kotak_option_contract
-                    call_contract = resolve_kotak_option_contract(expiry_angelone, call_strike, "CE")
-                    put_contract = resolve_kotak_option_contract(expiry_angelone, put_strike, "PE")
+                    call_contract = resolve_kotak_option_contract(expiry_angelone, call_strike, "CE", token=b_token)
+                    put_contract = resolve_kotak_option_contract(expiry_angelone, put_strike, "PE", token=b_token)
                 else:
                     from common.angelone_client import resolve_option_token
                     call_contract = resolve_option_token(expiry_angelone, call_strike, "CE")
                     put_contract = resolve_option_token(expiry_angelone, put_strike, "PE")
 
-                from common.entry_order_manager import check_duplicate_entry_guard, get_broker_token
-                b_token = get_broker_token(track_broker)
                 is_dup, dup_reason = check_duplicate_entry_guard(
                     broker=track_broker,
                     token=b_token,

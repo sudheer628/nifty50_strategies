@@ -221,8 +221,8 @@ def get_broker_token(broker: str, redis_client=None) -> str:
         if os.getenv("TEST_MODE") == "true" or os.getenv("MOCK_BROKER") == "true":
             return MOCK_TOKEN
         try:
-            from common.kotak_neo_adapter import KotakNeoAdapter
-            adapter = KotakNeoAdapter()
+            from common.broker_adapters import get_broker_adapter
+            adapter = get_broker_adapter("kotak")
             return adapter.get_access_token(redis_client=redis_client)
         except Exception as exc:
             if os.getenv("TEST_MODE") == "true" or os.getenv("MOCK_BROKER") == "true":
@@ -271,8 +271,8 @@ def get_available_funds(broker: str, token: str) -> float:
         return float(funds)
 
     elif broker in ("kotak", "kotakneo", "kotak_neo", "neo"):
-        from common.kotak_neo_adapter import KotakNeoAdapter
-        return KotakNeoAdapter().get_available_funds(token)
+        from common.broker_adapters import get_broker_adapter
+        return get_broker_adapter("kotak").get_available_funds(token)
 
     raise ValueError(f"Unsupported broker '{broker}' for funds check")
 
@@ -493,8 +493,8 @@ def place_market_order(
         }
 
     elif broker in ("kotak", "kotakneo", "kotak_neo", "neo"):
-        from common.kotak_neo_adapter import KotakNeoAdapter
-        adapter = KotakNeoAdapter()
+        from common.broker_adapters import get_broker_adapter
+        adapter = get_broker_adapter("kotak")
         res = adapter.place_market_order(
             token=token,
             contract=contract,
@@ -561,8 +561,8 @@ def cancel_broker_order(
         return {"action": "cancel", "order_id": order_id, "success": success, "http_status": resp.status_code, "response": body}
 
     elif broker in ("kotak", "kotakneo", "kotak_neo", "neo"):
-        from common.kotak_neo_adapter import KotakNeoAdapter
-        return KotakNeoAdapter().cancel_order(token=token, order_id=str(order_id), variety=variety)
+        from common.broker_adapters import get_broker_adapter
+        return get_broker_adapter("kotak").cancel_order(token=token, order_id=str(order_id), variety=variety)
 
     raise ValueError(f"Unsupported broker '{broker}'")
 
@@ -636,8 +636,8 @@ def fetch_normalized_orders(broker: str, token: str) -> List[Dict[str, Any]]:
         return normalized
 
     elif broker in ("kotak", "kotakneo", "kotak_neo", "neo"):
-        from common.kotak_neo_adapter import KotakNeoAdapter
-        orders = KotakNeoAdapter().fetch_order_book(token)
+        from common.broker_adapters import get_broker_adapter
+        orders = get_broker_adapter("kotak").fetch_order_book(token)
         normalized = []
         for o in orders:
             oid = str(o.get("order_id") or o.get("orderid") or "")
@@ -763,8 +763,8 @@ def fetch_broker_positions(broker: str, token: str) -> List[Dict[str, Any]]:
         return body.get("data") or []
 
     elif broker in ("kotak", "kotakneo", "kotak_neo", "neo"):
-        from common.kotak_neo_adapter import KotakNeoAdapter
-        res = KotakNeoAdapter().fetch_positions(token)
+        from common.broker_adapters import get_broker_adapter
+        res = get_broker_adapter("kotak").fetch_positions(token)
         return res.get("data") or []
 
     raise ValueError(f"Unsupported broker '{broker}' for positions check")

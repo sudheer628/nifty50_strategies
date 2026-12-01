@@ -16,6 +16,7 @@ import csv
 import io
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -39,6 +40,7 @@ logger = logging.getLogger("kotak_neo_adapter")
 
 DEFAULT_KOTAK_BASE_URL = "https://gw-napi.kotaksecurities.com"
 DEFAULT_KOTAK_REDIS_KEY = "kotak_access_token"
+DEFAULT_STOP_LIMIT_BUFFER_PCT = 2.0
 NEO_FIN_KEY = "neotradeapi"
 
 # NSE Weekly Option Month Code Mapping: Jan-Sep -> 1-9, Oct -> O, Nov -> N, Dec -> D
@@ -99,10 +101,11 @@ def parse_expiry_to_date(expiry_val: Any) -> Optional[date]:
 def is_monthly_expiry(expiry_date: date) -> bool:
     """
     Check if expiry date is the monthly expiry for that month.
-    In NSE F&O, the monthly expiry is the last contract expiry in that calendar month.
-    If adding 7 days rolls into the subsequent month, there are no further weekly expiries.
+    Accounts for Monday-holiday shifts (preponed from Tuesday) as well as
+    adding 7 days rolling into the subsequent month.
     """
-    return (expiry_date + timedelta(days=7)).month != expiry_date.month
+    scheduled = expiry_date + timedelta(days=1) if expiry_date.weekday() == 0 else expiry_date
+    return (scheduled + timedelta(days=7)).month != scheduled.month
 
 
 def format_kotak_trading_symbol(
@@ -180,10 +183,10 @@ def resolve_kotak_option_contract(
     if is_mock:
         tok = f"MOCK_KOTAK_{strike}_{option_type.upper()}"
     else:
-        # Live: the order payload needs the numeric instrument key (tk) from the daily F&O master.
+        # Live: the order payload / resolution needs the numeric instrument key from the daily F&O master.
         # Fail closed: an unresolved contract must never reach order placement.
         if not token:
-            raise RuntimeError(f"Kotak contract {trading_symbol}: session token required to resolve instrument key")
+            token = KotakNeoAdapter().get_access_token()
         tok = lookup_kotak_fno_token(trading_symbol, token)
 
     contract = {
@@ -209,31 +212,45 @@ _KOTAK_MASTER_MEM: Dict[str, str] = {}
 
 
 def _find_fno_csv_url(payload: Any) -> Optional[str]:
-    """Locate the F&O CSV URL inside the masterscrip/file-paths response (shape-tolerant)."""
-    if isinstance(payload, str):
-        return payload if payload.lower().endswith(".csv") and "fno" in payload.lower() else None
-    if isinstance(payload, dict):
-        for k, v in payload.items():
-            if "fno" in str(k).lower():
-                found = _find_fno_csv_url(v)
-                if found:
-                    return found
-        for v in payload.values():
-            found = _find_fno_csv_url(v)
-            if found:
-                return found
-    if isinstance(payload, list):
-        for v in payload:
-            found = _find_fno_csv_url(v)
-            if found:
-                return found
+    """Locate the NSE F&O scrip-master CSV URL inside the masterscrip/file-paths response."""
+    candidates: List[Tuple[str, str]] = []
+
+    def _collect(value: Any, hint: str = "") -> None:
+        if isinstance(value, str):
+            candidates.append((value.strip(), hint))
+        elif isinstance(value, dict):
+            labels = [
+                str(nested).lower()
+                for key, nested in value.items()
+                if key.lower() in ("name", "filename", "file_name", "exchange", "segment")
+                and isinstance(nested, str)
+            ]
+            obj_hint = f"{hint} {' '.join(labels)}"
+            for key, nested in value.items():
+                _collect(nested, f"{obj_hint} {str(key).lower()}")
+        elif isinstance(value, list):
+            for nested in value:
+                _collect(nested, hint)
+
+    if isinstance(payload, dict) and isinstance(payload.get("data"), dict) and "filesPaths" in payload["data"]:
+        _collect(payload["data"]["filesPaths"])
+    if not candidates:
+        _collect(payload)
+
+    for candidate, hint in candidates:
+        low = candidate.lower()
+        has_fno = ("nse_fo" in low) or ("fno" in low) or ("nse_fo" in hint) or ("fno" in hint)
+        is_path = low.startswith(("http://", "https://", "/")) or ".csv" in low
+        if has_fno and is_path:
+            return candidate
     return None
 
 
 def _parse_master_csv(text: str) -> Dict[str, str]:
     """Map trading symbol -> instrument key from the F&O master CSV. Raises if columns are missing."""
     reader = csv.DictReader(io.StringIO(text))
-    fields = reader.fieldnames or []
+    fields = [field.strip().rstrip(";") for field in (reader.fieldnames or [])]
+    reader.fieldnames = fields
     tok_col = next((c for c in _KOTAK_TOKEN_COLUMNS if c in fields), None)
     sym_col = next((c for c in _KOTAK_SYMBOL_COLUMNS if c in fields), None)
     if not tok_col or not sym_col:
@@ -284,44 +301,73 @@ def lookup_kotak_fno_token(trading_symbol: str, token: str) -> str:
     return mapping[sym]
 
 
+def _resolve_stop_limit_buffer_pct() -> float:
+    """Resolve stop-loss limit buffer percentage (Redis -> .env -> 2.0%)."""
+    try:
+        from config import get_config_float
+        val = get_config_float("KOTAK_STOP_LIMIT_BUFFER_PCT", DEFAULT_STOP_LIMIT_BUFFER_PCT)
+    except Exception:
+        try:
+            val = float(os.getenv("KOTAK_STOP_LIMIT_BUFFER_PCT", str(DEFAULT_STOP_LIMIT_BUFFER_PCT)))
+        except (TypeError, ValueError):
+            val = DEFAULT_STOP_LIMIT_BUFFER_PCT
+    return max(0.0, float(val))
+
+
+def _compute_stop_limit_price(trigger_price: float, buffer_pct: Optional[float] = None) -> float:
+    """
+    Compute protective SL limit price (trigger minus buffer, floored to 0.05 tick).
+    Matches scalper-pro/app/positions.py::_stop_limit_price for Kotak options RMS.
+    """
+    trig = float(trigger_price)
+    buf = _resolve_stop_limit_buffer_pct() if buffer_pct is None else max(0.0, float(buffer_pct))
+    raw = trig * (1.0 - buf / 100.0)
+    limit = math.floor(raw / 0.05 + 1e-9) * 0.05
+    return round(max(0.05, min(limit, trig)), 2)
+
+
 def build_jdata_payload(
     *,
     transaction_type: str,
-    instrument_key: str,
+    instrument_key: str = "",
     trading_symbol: str,
     quantity: int,
     product: str,
     price_type: str = "MKT",
+    price: float = 0.0,
     trigger_price: float = 0.0,
 ) -> Dict[str, str]:
     """
-    Build the F&O order jData object per Kotak Neo Trade API docs
-    (sent form-encoded as a single 'jData' field to /quick/order/rule/ms/place).
+    Build the F&O order jData object matching Kotak Neo Trade API v2 (and scalper-pro).
+    Sent form-encoded as a single 'jData' field to /quick/order/rule/ms/place.
     """
-    side = "BUY" if str(transaction_type).upper() in ("B", "BUY") else "SELL"
+    ttype = "B" if str(transaction_type).upper() in ("B", "BUY") else "S"
+    req_pt = str(price_type or "MKT").upper().strip()
+    if req_pt in ("SL", "SL-LIMIT", "STOP_LIMIT", "STOPLOSS_LIMIT"):
+        ptype = "SL"
+    elif req_pt in ("SL-M", "SLM", "STOP_MARKET", "STOPLOSS_MARKET"):
+        ptype = "SL-M"
+    elif req_pt in ("L", "LMT", "LIMIT"):
+        ptype = "L"
+    else:
+        ptype = "MKT"
+
+    pr = f"{float(price):.2f}" if ptype in ("L", "SL") and float(price) > 0 else "0"
+    tp = f"{float(trigger_price):.2f}" if ptype in ("SL", "SL-M") and float(trigger_price) > 0 else "0"
     return {
         "am": "NO",
-        "as": "N",
-        "co": "N",
-        "ig": "N",
+        "dq": "0",
+        "es": "nse_fo",
         "mp": "0",
-        "os": "N",
+        "pc": str(product or "NRML"),
         "pf": "N",
-        "pm": "N",
-        "pr": "0.0",
-        "pt": price_type,
+        "pr": pr,
+        "pt": ptype,
         "qt": str(int(quantity)),
         "rt": "DAY",
-        "sb": "N",
-        "sp": f"{float(trigger_price):.2f}" if trigger_price else "0.0",
-        "st": "N",
-        "tg": side,
-        "tk": str(instrument_key),
+        "tp": tp,
         "ts": str(trading_symbol),
-        "tt": "N",
-        "ex": "NFO",
-        "pc": str(product or "NRML"),
-        "fi": "N",
+        "tt": ttype,
     }
 
 
@@ -356,6 +402,9 @@ class KotakNeoAdapter(BrokerAdapter):
                 "Content-Type": content_type,
             }
 
+        if not self.sid:
+            self._hydrate_session_context()
+
         headers: Dict[str, str] = {
             "Auth": token,
             "neo-fin-key": NEO_FIN_KEY,
@@ -374,6 +423,57 @@ class KotakNeoAdapter(BrokerAdapter):
             headers["Authorization"] = f"Bearer {token}"
 
         return headers
+
+    def _apply_session_payload(self, raw_str: str) -> Optional[str]:
+        """Parse Kotak session JSON or raw token string and update self.sid / self.base_url."""
+        raw_str = str(raw_str or "").strip()
+        if not raw_str:
+            return None
+        if raw_str.startswith("{") and raw_str.endswith("}"):
+            try:
+                data = json.loads(raw_str)
+            except Exception as parse_exc:
+                logger.warning("Failed parsing Kotak JSON session: %s", parse_exc)
+                return None
+            if isinstance(data, dict):
+                tok = data.get("token") or data.get("access_token") or data.get("Auth") or ""
+                if data.get("sid") or data.get("Sid"):
+                    self.sid = str(data.get("sid") or data.get("Sid")).strip()
+                if data.get("base_url") or data.get("baseUrl"):
+                    self.base_url = str(data.get("base_url") or data.get("baseUrl")).rstrip("/")
+                return str(tok).strip() if tok else None
+            return None
+        return raw_str
+
+    def _hydrate_session_context(self, redis_client: Optional[Any] = None) -> Optional[str]:
+        """Populate self.sid and self.base_url from Redis/env session JSON if not yet set."""
+        redis_key = os.getenv("KOTAK_REDIS_KEY", DEFAULT_KOTAK_REDIS_KEY)
+        r = redis_client
+        if r is None:
+            try:
+                from config import get_redis_client
+                r = get_redis_client()
+            except Exception as exc:
+                logger.debug("Failed acquiring Redis client for Kotak Neo: %s", exc)
+
+        if r is not None:
+            try:
+                raw = r.get(redis_key)
+                if raw:
+                    raw_str = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                    tok = self._apply_session_payload(raw_str)
+                    if tok:
+                        return tok
+            except Exception as exc:
+                logger.debug("Failed reading Kotak session from Redis (%s): %s", redis_key, exc)
+
+        for env_var in ("KOTAK_ACCESS_TOKEN", "KOTAK_TOKEN"):
+            val = os.getenv(env_var)
+            if val:
+                tok = self._apply_session_payload(val)
+                if tok:
+                    return tok
+        return None
 
     def _post_order_request(self, url: str, token: str, payload: Dict[str, Any], action: str, jdata: bool = False) -> Dict[str, Any]:
         """
@@ -402,68 +502,11 @@ class KotakNeoAdapter(BrokerAdapter):
         Kotak session generator stores a JSON payload in Redis key 'kotak_access_token':
         {"token": "<trade_token>", "sid": "<edit_sid>", "base_url": "<base_url>"}
         """
-        r = redis_client
-        if r is None:
-            try:
-                from config import get_redis_client
-
-                r = get_redis_client()
-            except Exception as exc:
-                logger.debug("Failed acquiring Redis client for Kotak Neo: %s", exc)
+        tok = self._hydrate_session_context(redis_client=redis_client)
+        if tok:
+            return tok
 
         redis_key = os.getenv("KOTAK_REDIS_KEY", DEFAULT_KOTAK_REDIS_KEY)
-
-        if r is not None:
-            try:
-                raw = r.get(redis_key)
-                if raw:
-                    raw_str = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
-                    raw_str = raw_str.strip()
-                    if raw_str.startswith("{") and raw_str.endswith("}"):
-                        try:
-                            data = json.loads(raw_str)
-                            token = (
-                                data.get("token")
-                                or data.get("access_token")
-                                or data.get("Auth")
-                                or ""
-                            )
-                            if data.get("sid") or data.get("Sid"):
-                                self.sid = data.get("sid") or data.get("Sid")
-                            if data.get("base_url") or data.get("baseUrl"):
-                                self.base_url = (
-                                    data.get("base_url") or data.get("baseUrl")
-                                ).rstrip("/")
-                            if token:
-                                return str(token).strip()
-                        except Exception as parse_exc:
-                            logger.warning(
-                                "Failed parsing Kotak JSON session from Redis: %s", parse_exc
-                            )
-                    else:
-                        return raw_str
-            except Exception as exc:
-                logger.debug("Failed reading Kotak session from Redis (%s): %s", redis_key, exc)
-
-        # Fallback to environment variables
-        for env_var in ("KOTAK_ACCESS_TOKEN", "KOTAK_TOKEN"):
-            val = os.getenv(env_var)
-            if val:
-                val = val.strip()
-                if val.startswith("{") and val.endswith("}"):
-                    try:
-                        data = json.loads(val)
-                        tok = data.get("token") or data.get("access_token") or ""
-                        if data.get("sid"):
-                            self.sid = data.get("sid")
-                        if data.get("base_url"):
-                            self.base_url = data.get("base_url").rstrip("/")
-                        if tok:
-                            return str(tok).strip()
-                    except Exception:
-                        pass
-                return val
-
         candidates = [
             f"{redis_key} (Redis)",
             "KOTAK_ACCESS_TOKEN (.env)",
@@ -549,6 +592,10 @@ class KotakNeoAdapter(BrokerAdapter):
             norm_p["quantity"] = qty
             norm_p["net_quantity"] = qty
             norm_p["netqty"] = qty
+            norm_p["overnight_buy_quantity"] = cf_buy
+            norm_p["overnight_sell_quantity"] = cf_sell
+            norm_p["day_buy_quantity"] = fl_buy
+            norm_p["day_sell_quantity"] = fl_sell
             norm_p["buy_price"] = buy_avg
             norm_p["average_price"] = buy_avg
             norm_p["exchange"] = "NSE_FO" if ex_seg in ("NSE_FO", "NFO") else ex_seg
@@ -639,6 +686,8 @@ class KotakNeoAdapter(BrokerAdapter):
             raw_ot = str(o.get("ordType") or o.get("pt") or o.get("order_type") or "").strip().upper()
             if raw_ot in ("SL-M", "SL-MKT", "STOPLOSS_MARKET"):
                 otype = "STOPLOSS_MARKET"
+            elif raw_ot in ("SL", "SL-L", "SL-LIMIT", "STOP_LIMIT", "STOPLOSS_LIMIT"):
+                otype = "STOPLOSS_LIMIT"
             elif raw_ot in ("MKT", "MARKET"):
                 otype = "MARKET"
             elif raw_ot in ("L", "LMT", "LIMIT"):
@@ -769,6 +818,7 @@ class KotakNeoAdapter(BrokerAdapter):
         )
         prod = contract.get("product") or contract.get("producttype") or "NRML"
         ttype = "B" if transaction_type.upper() in ("B", "BUY") else "S"
+        action_name = "place_market_buy" if ttype == "B" else "place_market_sell"
 
         instrument_key = str(contract.get("instrument_token") or contract.get("token") or contract.get("symboltoken") or "")
         if token != MOCK_TOKEN and not instrument_key:
@@ -778,8 +828,6 @@ class KotakNeoAdapter(BrokerAdapter):
             transaction_type=ttype, instrument_key=instrument_key, trading_symbol=str(sym),
             quantity=quantity, product=prod, price_type="MKT",
         )
-
-        action_name = "place_market_buy" if ttype == "B" else "place_market_sell"
         if token == MOCK_TOKEN:
             mock_oid = f"mock_kotak_{int(time.time() * 1000)}"
             return {
@@ -807,8 +855,11 @@ class KotakNeoAdapter(BrokerAdapter):
         # Map exchange to Kotak Neo segment code
         ex_upper = str(exchange or "").upper()
         segment = "nse_fo" if ex_upper in ("NFO", "NSE_FO", "FO") else "nse_cm"
+        quote_id = str(instrument_token)
+        if quote_id.upper().startswith("NIFTY") and trading_symbol:
+            quote_id = str(trading_symbol)
 
-        url = f"{self.base_url}/script-details/1.0/quotes/neosymbol/{segment}|{instrument_token}/all"
+        url = f"{self.base_url}/script-details/1.0/quotes/neosymbol/{segment}|{quote_id}/all"
         headers = self._headers(token, content_type="application/json")
         try:
             resp = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
@@ -844,8 +895,14 @@ class KotakNeoAdapter(BrokerAdapter):
         product: Optional[str] = None,
         tag: str = "AUTO-EXIT",
     ) -> Dict[str, Any]:
-        """Place a STOPLOSS_MARKET (SL-M) sell order via Kotak Neo API."""
+        """
+        Place a protective stop-loss SELL order via Kotak Neo API.
+        Kotak RMS blocks SL-M on options ("STOP LOSS MARKET ORDER NOT ALLOWED IN OPTIONS"),
+        so this submits a Stop-Loss Limit ('SL') order with a protective limit buffer below trigger
+        (matching scalper-pro).
+        """
         trigger_price = round_to_tick(trigger_price)
+        limit_price = _compute_stop_limit_price(trigger_price)
         sym = (
             position.get("tradingsymbol")
             or position.get("trading_symbol")
@@ -856,10 +913,11 @@ class KotakNeoAdapter(BrokerAdapter):
         instrument_key = str(position.get("instrument_token") or position.get("symboltoken") or position.get("tok") or "")
         if token != MOCK_TOKEN and not instrument_key:
             return {"action": "place", "success": False, "order_id": None,
-                    "error": f"Kotak SL-M blocked: no instrument key for {sym}"}
+                    "error": f"Kotak SL blocked: no instrument key for {sym}"}
         payload = build_jdata_payload(
             transaction_type="S", instrument_key=instrument_key, trading_symbol=str(sym),
-            quantity=target_qty, product=prod, price_type="SL-M", trigger_price=trigger_price,
+            quantity=target_qty, product=prod, price_type="SL",
+            price=limit_price, trigger_price=trigger_price,
         )
 
         if token == MOCK_TOKEN:
@@ -921,8 +979,9 @@ class KotakNeoAdapter(BrokerAdapter):
         trigger_price: float,
         tag: str = "AUTO-EXIT",
     ) -> Dict[str, Any]:
-        """Modify an existing SL-M order trigger price and quantity."""
+        """Modify an existing protective stop-loss (SL) order trigger price, limit price, and quantity."""
         trigger_price = round_to_tick(trigger_price)
+        limit_price = _compute_stop_limit_price(trigger_price)
         total_qty = order_filled_quantity(order) + target_qty
         oid = str(
             order.get("order_id")
@@ -934,8 +993,8 @@ class KotakNeoAdapter(BrokerAdapter):
 
         payload = {
             "no": oid,
-            "pr": "0",
-            "pt": "SL-M",
+            "pr": f"{limit_price:.2f}",
+            "pt": "SL",
             "qt": str(int(total_qty)),
             "tp": f"{trigger_price:.2f}",
             "vd": "DAY",
@@ -981,7 +1040,12 @@ class KotakNeoAdapter(BrokerAdapter):
         url = f"{self.base_url}/quick/order/cancel"
         result: Dict[str, Any] = {"action": "cancel", "order_id": str(order_id)}
         try:
-            resp = requests.post(url, headers=self._headers(token), data=payload, timeout=REQUEST_TIMEOUT)
+            resp = requests.post(
+                url,
+                headers=self._headers(token),
+                data={"jData": json.dumps(payload)},
+                timeout=REQUEST_TIMEOUT,
+            )
         except requests.exceptions.RequestException as exc:
             logger.error("Kotak cancel network error for %s; state UNKNOWN: %s", order_id, exc)
             result.update({"success": False, "order_id": str(order_id), "unknown_state": True,
