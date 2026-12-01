@@ -627,3 +627,20 @@ class TestKotakNeoInstrumentMasterAndPayload:
             assert live_contract["instrument_token"] == "48123"
         finally:
             _KOTAK_CONTRACT_CACHE.clear()
+
+    @patch("requests.get")
+    def test_fetch_order_book_skips_zero_string_avg_price(self, mock_get, adapter):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "stat": "Ok",
+            "data": [{
+                "nOrdNo": "261201009", "tok": "40004", "trdSym": "NIFTY26D0826000PE",
+                "ordSt": "complete", "trnsTp": "S", "ordType": "MKT",
+                "qty": "65", "fldQty": "65", "avgPrc": "0.00", "flPrc": "142.50", "prod": "NRML",
+            }],
+        }
+        mock_get.return_value = mock_resp
+        orders = adapter.fetch_order_book("valid_token")
+        assert len(orders) == 1
+        assert orders[0]["average_price"] == 142.50

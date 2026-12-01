@@ -41,6 +41,15 @@ DEFAULT_KOTAK_BASE_URL = "https://gw-napi.kotaksecurities.com"
 DEFAULT_KOTAK_REDIS_KEY = "kotak_access_token"
 NEO_FIN_KEY = "neotradeapi"
 
+
+def _first_positive_float(row: Dict[str, Any], keys: Tuple[str, ...]) -> float:
+    """Return the first positive float value among candidate keys, else 0.0."""
+    for key in keys:
+        val = _to_float(row.get(key))
+        if val > 0:
+            return val
+    return 0.0
+
 # NSE Weekly Option Month Code Mapping: Jan-Sep -> 1-9, Oct -> O, Nov -> N, Dec -> D
 MONTH_CODE_MAP: Dict[int, str] = {
     1: "1",
@@ -557,12 +566,9 @@ class KotakNeoAdapter(BrokerAdapter):
             else:
                 qty = _to_float(pos.get("qty") or pos.get("quantity") or pos.get("net_quantity") or 0)
 
-            buy_avg = _to_float(
-                pos.get("buyAvgPrc")
-                or pos.get("buy_price")
-                or pos.get("average_price")
-                or pos.get("cfbuyavgprice")
-                or 0.0
+            buy_avg = _first_positive_float(
+                pos,
+                ("buyAvgPrc", "buyavgprice", "cfbuyavgprice", "avgPrc", "avgPrice", "buy_price", "average_price"),
             )
             ex_seg = str(pos.get("exSeg") or pos.get("exchange") or "nse_fo").strip().upper()
 
@@ -684,14 +690,9 @@ class KotakNeoAdapter(BrokerAdapter):
             unfld = _to_float(o.get("unfldQty") or o.get("pending_quantity") or max(0, qty - fld))
             trig = _to_float(o.get("trgPrc") or o.get("tp") or o.get("trigger_price") or 0.0)
             tag = str(o.get("ig") or o.get("tag") or "").strip()
-            avg_p = _to_float(
-                o.get("avgPrc")
-                or o.get("avgPrice")
-                or o.get("flPrc")
-                or o.get("average_price")
-                or o.get("prc")
-                or o.get("price")
-                or 0.0
+            avg_p = _first_positive_float(
+                o,
+                ("avgPrc", "avgPrice", "flPrc", "average_price", "prc", "price"),
             )
 
             norm_o["order_id"] = oid
