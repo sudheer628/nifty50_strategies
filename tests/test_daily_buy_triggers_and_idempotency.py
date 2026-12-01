@@ -690,7 +690,8 @@ def test_full_carryforward_lifecycle_wednesday_to_thursday(tmp_path):
         "last_price": 210.0,
     }
 
-    with patch.object(tue_module, "place_exit_order_market", return_value={"success": True, "order_id": "ORD_CE_EXIT_MKT"}) as mock_mkt:
+    with patch.object(tue_module, "is_market_hours_ist", return_value=(True, "Market Open")), \
+         patch.object(tue_module, "place_exit_order_market", return_value={"success": True, "order_id": "ORD_CE_EXIT_MKT"}) as mock_mkt:
         tue_res = tue_module.manage_tuesday_exit_orders(
             token="SIM_TOKEN",
             positions=[ce_pos, pe_pos],
@@ -760,7 +761,8 @@ def test_full_carryforward_lifecycle_wednesday_to_thursday(tmp_path):
     # Step 5: Thursday 9:33 AM - Tuesday exit manager runs on Thursday morning.
     # PE is held at broker (65 qty).
     # Tuesday exit manager runs:
-    with patch.object(tue_module, "place_exit_order_market") as mock_mkt_thu:
+    with patch.object(tue_module, "is_market_hours_ist", return_value=(True, "Market Open")), \
+         patch.object(tue_module, "place_exit_order_market") as mock_mkt_thu:
         thu_res = tue_module.manage_tuesday_exit_orders(
             token="SIM_TOKEN",
             positions=[pe_pos],  # only PE position carried forward

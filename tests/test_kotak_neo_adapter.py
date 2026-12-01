@@ -108,7 +108,8 @@ class TestKotakNeoHeaders:
         assert headers["neo-fin-key"] == NEO_FIN_KEY
         assert headers["Content-Type"] == "application/x-www-form-urlencoded"
 
-    def test_headers_fallback_bearer(self):
+    def test_headers_fallback_bearer(self, monkeypatch):
+        monkeypatch.delenv("KOTAK_CONSUMER_KEY", raising=False)
         adapter = KotakNeoAdapter(consumer_key="")
         headers = adapter._headers("my_token")
         assert headers["Authorization"] == "Bearer my_token"

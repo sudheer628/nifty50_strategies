@@ -551,7 +551,8 @@ class TestCollectorKotakRouting:
             st.enter_context(patch.object(mod, "check_nse_holiday", return_value=False))
             st.enter_context(patch.object(mod, "is_strategy_closing_day", return_value=False))
             st.enter_context(patch.object(mod, "load_active_snapshot", return_value={}))
-            st.enter_context(patch.object(mod, snap_attr, str(tmp_path / snap_name)))
+            if snap_attr:
+                st.enter_context(patch.object(mod, snap_attr, str(tmp_path / snap_name)))
             st.enter_context(patch("common.unified_strategy_store.ACTIVE_STRATEGIES_JSON", str(tmp_path / "active_strategies.json")))
             st.enter_context(patch("common.unified_strategy_store.sync_active_cycles_to_mongodb"))
             st.enter_context(patch("common.unified_strategy_store.reset_cycle_live_logs_in_mongodb"))
@@ -592,7 +593,7 @@ class TestCollectorKotakRouting:
             st.enter_context(patch("scripts.auto_record_manual_exit.reconcile_broker_positions_with_snapshot"))
             st.enter_context(patch("config.ACTIVE_SNAPSHOT_FILE", str(tmp_path / "current_week_buy.json")))
             self._assert_collector_passes_kotak_token(
-                tmp_path, wc, date(2026, 12, 1), "ACTIVE_SNAPSHOT_FILE", "current_week_buy.json",
+                tmp_path, wc, date(2026, 12, 1), None, "current_week_buy.json",
                 "_ensure_db", "weekly.db",
             )
 

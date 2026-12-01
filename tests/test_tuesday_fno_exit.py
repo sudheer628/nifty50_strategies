@@ -1792,7 +1792,8 @@ def test_tuesday_partial_slm_cancel_protects_other_track_quantity():
         "filled_quantity": 65,
     }]
 
-    with patch.object(tue_module, "cancel_order", side_effect=mock_cancel) as mock_cancel_call, \
+    with patch.object(tue_module, "is_market_hours_ist", return_value=(True, "Market Open")), \
+         patch.object(tue_module, "cancel_order", side_effect=mock_cancel) as mock_cancel_call, \
          patch.object(tue_module, "fetch_order_book", return_value=orders_after_cancel), \
          patch.object(tue_module, "fetch_positions", return_value=fresh_positions_after_cancel), \
          patch.object(tue_module, "place_exit_order_market", return_value={"success": True, "order_id": "mkt_remain_456"}) as mock_place_mkt, \
