@@ -240,7 +240,7 @@ class UnifiedStrategyStoreTests(unittest.TestCase):
 
         # Verify Redis calls for CALL exit
         call_key = "fno:upstox:enabled:tue:2026-11-03:22900:CE"
-        mock_redis.set.assert_any_call(call_key, json.dumps({"enabled": True, "qty": 130}), ex=604800)
+        mock_redis.set.assert_any_call(call_key, json.dumps({"enabled": True, "qty": 130, "mode": "immediate"}), ex=604800)
         mock_redis.set.assert_any_call("ORDERS_LIVE_TUE", "1")
         mock_redis.set.assert_any_call("fno:orders_live:tuesday", "1")
 
@@ -267,7 +267,7 @@ class UnifiedStrategyStoreTests(unittest.TestCase):
             redis_client=mock_redis,
         )
         self.assertTrue(res2)
-        mock_redis.set.assert_any_call(put_key, json.dumps({"enabled": True, "qty": 130}), ex=604800)
+        mock_redis.set.assert_any_call(put_key, json.dumps({"enabled": True, "qty": 130, "mode": "immediate"}), ex=604800)
         mock_redis.set.assert_any_call("ORDERS_LIVE_TUE", "1")
 
         # 3. Third trigger: Duplicate CALL exit (must be suppressed!)
@@ -331,8 +331,8 @@ class UnifiedStrategyStoreTests(unittest.TestCase):
 
         call_key = "fno:upstox:enabled:tue:2026-11-03:22900:CE"
         put_key = "fno:upstox:enabled:tue:2026-11-03:23100:PE"
-        mock_redis.set.assert_any_call(call_key, json.dumps({"enabled": True, "qty": 130}), ex=604800)
-        mock_redis.set.assert_any_call(put_key, json.dumps({"enabled": True, "qty": 130}), ex=604800)
+        mock_redis.set.assert_any_call(call_key, json.dumps({"enabled": True, "qty": 130, "mode": "immediate"}), ex=604800)
+        mock_redis.set.assert_any_call(put_key, json.dumps({"enabled": True, "qty": 130, "mode": "immediate"}), ex=604800)
         mock_redis.set.assert_any_call("ORDERS_LIVE_TUE", "1")
 
         # Subsequent exit should be suppressed
@@ -375,7 +375,7 @@ class UnifiedStrategyStoreTests(unittest.TestCase):
         self.assertTrue(res)
 
         thu_call_key = "fno:angelone:enabled:thu:2026-11-03:23000:CE"
-        mock_redis.set.assert_any_call(thu_call_key, json.dumps({"enabled": True, "qty": 65}), ex=604800)
+        mock_redis.set.assert_any_call(thu_call_key, json.dumps({"enabled": True, "qty": 65, "mode": "immediate"}), ex=604800)
         mock_redis.set.assert_any_call("ORDERS_LIVE_THU", "1")
         mock_redis.set.assert_any_call("fno:orders_live:thursday", "1")
 
@@ -409,7 +409,7 @@ class UnifiedStrategyStoreTests(unittest.TestCase):
             self.assertTrue(res)
 
             call_key = "fno:upstox:enabled:tue:2026-11-03:22900:CE"
-            mock_redis.set.assert_any_call(call_key, json.dumps({"enabled": True, "qty": 65}), ex=604800)
+            mock_redis.set.assert_any_call(call_key, json.dumps({"enabled": True, "qty": 65, "mode": "immediate"}), ex=604800)
 
     @patch("common.unified_strategy_store.get_mongodb_db", return_value=None)
     def test_peak_exit_publishes_redis_authorization_when_both_legs_active(self, mock_mongo):

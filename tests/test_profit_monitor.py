@@ -44,6 +44,11 @@ class ProfitMonitorTests(unittest.TestCase):
             "put_strike": 24800,
             "call_buy_price": 100.0,
             "put_buy_price": 100.0,
+            "alpha_fsm": {
+                "state": "DUAL_LONG",
+                "call_leg": {"status": "ACTIVE", "state": "LONG_CALL", "exit_price": None},
+                "put_leg": {"status": "ACTIVE", "state": "LONG_PUT", "exit_price": None},
+            },
         }
 
     def tearDown(self):
@@ -561,9 +566,13 @@ class ProfitMonitorTests(unittest.TestCase):
         self.assertTrue(success)
         mock_discord.assert_not_called()
 
+    @patch("common.unified_strategy_store.record_exit_signal_and_sync_mongo", return_value=True)
+    @patch("common.profit_monitor.update_snapshot_for_profit_target_exit")
     @patch("common.profit_monitor.update_active_peak_state")
     @patch("common.profit_monitor.send_peak_alert_discord")
-    def test_discord_failure_rolls_back_notification_state_for_retry(self, mock_send_discord, mock_save_peak):
+    def test_discord_failure_rolls_back_notification_state_for_retry(
+        self, mock_send_discord, mock_save_peak, mock_update_profit_exit, mock_record_exit
+    ):
         # When sending Discord alert fails, last_notified_* and alerts_sent_today roll back
         mock_send_discord.return_value = False
 
@@ -652,6 +661,11 @@ class ProfitMonitorTests(unittest.TestCase):
             "put_strike": 23100,
             "call_buy_price": 303.60,
             "put_buy_price": 160.25,
+            "alpha_fsm": {
+                "state": "DUAL_LONG",
+                "call_leg": {"status": "ACTIVE", "state": "LONG_CALL", "exit_price": None},
+                "put_leg": {"status": "ACTIVE", "state": "LONG_PUT", "exit_price": None},
+            },
             "peak_profit": {
                 "peak_pnl_pts": 0.0,
                 "peak_pnl_pct": 0.0,

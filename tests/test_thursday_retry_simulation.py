@@ -85,6 +85,8 @@ def _run_retry(spot_ltp: float, spot_open: float, gate: EntryGateResult, option_
         st.enter_context(patch("config.get_config_bool", return_value=True))
         st.enter_context(patch("config.get_broker_for_track", return_value="upstox"))
         st.enter_context(patch("config.get_entry_qty_for_track", return_value=65))
+        st.enter_context(patch("common.entry_order_manager.get_broker_token", return_value="mock-token"))
+        st.enter_context(patch("common.entry_order_manager.check_duplicate_entry_guard", return_value=(False, "Clean")))
         st.enter_context(patch("common.entry_order_manager.resolve_upstox_option_key",
                                side_effect=lambda exp, k, opt: f"NSE_FO|{k}{opt}"))
         mock_buy = st.enter_context(patch("common.entry_order_manager.execute_paired_market_buy", return_value={
