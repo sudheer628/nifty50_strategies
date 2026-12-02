@@ -742,3 +742,43 @@ def test_main_profit_exit_emits_timestamped_logs_and_valid_json(tmp_path, monkey
     assert "[CYCLE-PL][THURSDAY]" in logged
     assert logged[:4].isdigit() and " - nifty50_strategies - INFO - " in logged
 
+
+def test_opening_window_thresholds_and_cutoff_respect_redis_overrides(monkeypatch):
+    import config
+    from tests.test_shared_contract_isolation import FakeRedis
+
+    saved = dict(config._config_redis_state)
+    saved["failed_clients"] = set(config._config_redis_state["failed_clients"])
+    r = FakeRedis({
+        "OPENING_DUAL_LEG_MIN_PCT": "35.0",
+        "OPENING_SINGLE_LEG_MIN_PCT": "60.0",
+        "OPENING_WINDOW_END_IST": "09:39",
+    })
+    config._config_redis_state.update({"client": r, "unavailable": False, "failed_clients": set()})
+    try:
+        monkeypatch.setattr("common.calendar_utils.check_nse_holiday", lambda d: False)
+        now_0938 = _dt(2026, 12, 2, 9, 38, tzinfo=m.IST)
+        both_open = {
+            "CALL": {"leg": "CALL", "symbol": "C", "strike": 26000, "opt_type": "CE",
+                     "open_qty": 65, "ltp": 135.0, "buy_price": 100.0, "open_pl_pct": 35.0, "leg_pl": 2275.0, "instrument_token": CE_TOK},
+            "PUT": {"leg": "PUT", "symbol": "P", "strike": 25900, "opt_type": "PE",
+                    "open_qty": 65, "ltp": 135.0, "buy_price": 100.0, "open_pl_pct": 35.0, "leg_pl": 2275.0, "instrument_token": PE_TOK},
+        }
+        p_dual = m.plan_profit_exit({"legs": both_open, "total_pl_pct": 35.0}, 20.0, now=now_0938)
+        assert p_dual["action"] == "none"
+        assert p_dual["window"] == "opening_0915_0939"
+        assert p_dual["threshold_pct"] == 35.0
+
+        one_open = {
+            "CALL": {"leg": "CALL", "symbol": "C", "strike": 26000, "opt_type": "CE",
+                     "open_qty": 0, "ltp": None, "buy_price": 100.0, "open_pl_pct": None, "leg_pl": 0.0, "instrument_token": CE_TOK},
+            "PUT": {"leg": "PUT", "symbol": "P", "strike": 25900, "opt_type": "PE",
+                    "open_qty": 65, "ltp": 155.0, "buy_price": 100.0, "open_pl_pct": 55.0, "leg_pl": 3575.0, "instrument_token": PE_TOK},
+        }
+        p_single = m.plan_profit_exit({"legs": one_open, "total_pl_pct": 27.5}, 20.0, now=now_0938)
+        assert p_single["action"] == "none"
+        assert p_single["threshold_pct"] == 60.0
+    finally:
+        config._config_redis_state.clear()
+        config._config_redis_state.update(saved)
+

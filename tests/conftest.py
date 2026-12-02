@@ -38,8 +38,12 @@ _ISOLATED_ENV = {
     "LIVE_EXIT_TRIGGER_THURSDAY": "false",
     "LIVE_BUY_TRIGGER_TUESDAY": "false",
     "LIVE_BUY_TRIGGER_THURSDAY": "false",
-    # Pin strike grid to canonical 50-pt NIFTY default so tests never depend on live .env
+    # Pin strike grid & exit thresholds to canonical defaults so tests never depend on live .env
     "ITM1_STRIKE_STEP": "50",
+    "PROFIT_TARGET_EXIT_PCT": "20.0",
+    "OPENING_DUAL_LEG_MIN_PCT": "30.0",
+    "OPENING_SINGLE_LEG_MIN_PCT": "50.0",
+    "OPENING_WINDOW_END_IST": "09:35",
 }
 
 os.environ.update(_ISOLATED_ENV)

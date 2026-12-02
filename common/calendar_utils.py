@@ -229,13 +229,20 @@ def is_thursday_strategy_active_day(target_date: Optional[date] = None) -> bool:
     return False
 
 
-def is_opening_volatility_window_ist(ref_dt: Optional[datetime] = None) -> bool:
+def is_opening_volatility_window_ist(
+    ref_dt: Optional[datetime] = None,
+    redis_client=None,
+) -> bool:
     """
-    Return True during the 09:15 - 09:35 IST opening volatility window on weekdays
-    (inclusive of the 09:35 minute: 09:15:00 through 09:35:59 IST).
-    Returns False on weekends, exchange holidays, or outside 09:15-09:35 IST.
+    Return True during the IST opening volatility window on active NSE weekdays
+    (09:15:00 through the configured end minute inclusive, default 09:35:59 IST).
+
+    The cutoff minute is read dynamically via ``config.get_opening_window_end_ist``
+    (Redis ``OPENING_WINDOW_END_IST`` -> .env -> default 09:35). Returns False on
+    weekends, exchange holidays, or outside the configured window.
     """
     from datetime import timezone
+    from config import get_opening_window_end_ist
     try:
         from zoneinfo import ZoneInfo
         ist_tz = ZoneInfo("Asia/Kolkata")
@@ -251,8 +258,9 @@ def is_opening_volatility_window_ist(ref_dt: Optional[datetime] = None) -> bool:
     if now_ist.weekday() >= 5 or check_nse_holiday(now_ist.date()):
         return False
 
+    end_hm = get_opening_window_end_ist(redis_client=redis_client)
     hm = (now_ist.hour, now_ist.minute)
-    return (9, 15) <= hm <= (9, 35)
+    return (9, 15) <= hm <= end_hm
 
 
 def get_thursday_strategy_cycle_role(target_date: Optional[date] = None) -> str:

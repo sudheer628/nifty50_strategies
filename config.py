@@ -141,6 +141,10 @@ PUT_IV_SPIKE_THRESHOLD = float(os.getenv("PUT_IV_SPIKE_THRESHOLD", "18.0"))  # I
 # ---------------------------------------------------------------------------
 PEAK_ALERT_MIN_PROFIT_PCT = float(os.getenv("PEAK_ALERT_MIN_PROFIT_PCT", "20.0"))
 PROFIT_TARGET_EXIT_PCT = float(os.getenv("PROFIT_TARGET_EXIT_PCT", os.getenv("PEAK_ALERT_MIN_PROFIT_PCT", "20.0")))
+# Opening-window override defaults for scripts/cycle_pl_monitor.py (also overridable via Redis)
+OPENING_DUAL_LEG_MIN_PCT = float(os.getenv("OPENING_DUAL_LEG_MIN_PCT", "30.0"))
+OPENING_SINGLE_LEG_MIN_PCT = float(os.getenv("OPENING_SINGLE_LEG_MIN_PCT", "50.0"))
+OPENING_WINDOW_END_IST = os.getenv("OPENING_WINDOW_END_IST", "09:35").strip() or "09:35"
 PEAK_ALERT_HYSTERESIS_PCT = float(os.getenv("PEAK_ALERT_HYSTERESIS_PCT", "5.0"))
 PEAK_ALERT_HYSTERESIS_PTS = float(os.getenv("PEAK_ALERT_HYSTERESIS_PTS", "10.0"))
 PEAK_ALERT_ENABLED = os.getenv("PEAK_ALERT_ENABLED", "true").lower() in ("true", "1", "yes")
@@ -239,6 +243,8 @@ REDIS_CONFIG_KEYS = (
     "TUESDAY_BROKER", "THURSDAY_BROKER",
     "LOTS_TUESDAY", "LOTS_THURSDAY", "NIFTY_LOT_SIZE", "STRATEGY_BUY_QTY",
     "PROFIT_TARGET_EXIT_PCT",
+    "OPENING_DUAL_LEG_MIN_PCT", "OPENING_SINGLE_LEG_MIN_PCT",
+    "OPENING_WINDOW_END_IST",
 )
 _TRUE_VALUES = ("true", "1", "yes", "on")
 _FALSE_VALUES = ("false", "0", "no", "off")
@@ -339,6 +345,44 @@ def get_config_float(key: str, default: float, redis_client=None, min_value: Opt
         _log_config(key, val, source)
         return val
     return float(default)
+
+
+def _parse_ist_hhmm(raw: str) -> tuple[int, int] | None:
+    """Parse 'HH:MM', 'H:MM', or 'HHMM' into (hour, minute) within NSE session bounds."""
+    s = str(raw).strip().strip("'\"")
+    if ":" in s:
+        parts = s.split(":")
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            return None
+        hour, minute = int(parts[0]), int(parts[1])
+    elif s.isdigit() and len(s) in (3, 4):
+        hour, minute = int(s[:-2]), int(s[-2:])
+    else:
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    # Opening volatility window begins at 09:15 IST and cannot extend past NSE close (15:30 IST).
+    if not ((9, 15) <= (hour, minute) <= (15, 30)):
+        return None
+    return (hour, minute)
+
+
+def get_opening_window_end_ist(
+    default: tuple[int, int] = (9, 35),
+    redis_client=None,
+) -> tuple[int, int]:
+    """Inclusive opening-window end (hour, minute) in IST: Redis first, then .env, then default."""
+    for raw, source in _config_candidates("OPENING_WINDOW_END_IST", redis_client):
+        parsed = _parse_ist_hhmm(raw)
+        if parsed is not None:
+            _log_config("OPENING_WINDOW_END_IST", f"{parsed[0]:02d}:{parsed[1]:02d}", source)
+            return parsed
+        logger.warning(
+            "Ignoring invalid OPENING_WINDOW_END_IST=%r from %s (expected HH:MM between 09:15 and 15:30); trying next source",
+            raw,
+            source,
+        )
+    return default
 
 
 def set_config_value(key: str, value: str, redis_client=None) -> bool:

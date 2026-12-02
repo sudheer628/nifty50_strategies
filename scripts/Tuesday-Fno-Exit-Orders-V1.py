@@ -2793,7 +2793,7 @@ def main() -> int:
             }, indent=2))
             return 0
 
-        # Opening Volatility Guard: cycle_pl_monitor owns 09:15 - 09:35 IST exits exclusively
+        # Opening Volatility Guard: cycle_pl_monitor owns exits through OPENING_WINDOW_END_IST (default 09:35 IST)
         from common.calendar_utils import is_opening_volatility_window_ist
         if is_opening_volatility_window_ist():
             logger.info("Opening volatility window (09:15-09:35 IST) active; deferring to cycle_pl_monitor.")

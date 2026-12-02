@@ -18,14 +18,19 @@
 
 ---
 
-### Rule 2: Dual-Tier Exit Hierarchy (20% Combined Strangle Peak vs. Alpha FSM)
-* **Tier 1 — Portfolio-Level 20% Combined Strangle Target (`PROFIT_TARGET_20PCT`)**:
-  - Evaluated **first** across the combined strangle premium:
+### Rule 2: Three-Tier Exit Hierarchy (Opening Volatility Window -> 20% Combined Peak -> Alpha FSM)
+* **Tier 0 — Opening Volatility Window (`09:15–09:35 IST` default, `cycle_pl_monitor.py` sole owner)**:
+  - Market open (`09:15–09:35 IST`, configurable via Redis `OPENING_WINDOW_END_IST`) experiences sharp two-way premium swings. During this window:
+    - `Tuesday-Fno-Exit-Orders-V1.py`, `Thursday-Fno-Exit-Orders-V1.py`, and `common/profit_monitor.py` (`defer_opening_window=True`) **defer** exit execution and 20% target publishing via `common.calendar_utils.is_opening_volatility_window_ist()`.
+    - `scripts/cycle_pl_monitor.py --profit-exit --execute` runs every 1 minute (under `flock` + `broker_execution_lock(broker_name)`) with stricter volatility-aware rules:
+      - **Both legs active**: Combined cycle P&L must be **strictly greater than** `OPENING_DUAL_LEG_MIN_PCT` (default `30.0%`).
+      - **One leg active** (the other already closed earlier/manually): Remaining active leg's own P&L `(ltp - buy_price) / buy_price * 100` must be **>= `OPENING_SINGLE_LEG_MIN_PCT`** (default `50.0%`).
+* **Tier 1 — Regular Hours Portfolio-Level 20% Combined Strangle Target (`09:36+ IST`)**:
+  - Outside the opening window, `scripts/cycle_pl_monitor.py` runs every 4 minutes (`--threshold` / Redis `PROFIT_TARGET_EXIT_PCT`, default `20.0%`) and `common/profit_monitor.py` evaluates combined strangle peak on every collector/monitor tick:
     $$\text{Combined LTP} = \text{CE\_LTP} + \text{PE\_LTP} \ge 1.20 \times (\text{CE\_entry} + \text{PE\_entry})$$
-  - **Condition**: Only valid when **both legs are currently ACTIVE**.
-  - **Action**: If reached, **both legs are SOLD immediately** via market orders. Both legs transition to `PROFIT_TARGET_CLOSED` in Alpha FSM state, and the cycle is marked `closed`.
-* **Tier 2 — Alpha FSM Leg-by-Leg Execution**:
-  - If the 20% portfolio target is not triggered (or if one leg has already exited), Alpha FSM is the **sole decision maker** for each active leg independently:
+  - **Action**: Cancels any open cycle orders (requiring order-book confirmation), submits sequential MARKET SELL orders (higher-P&L leg first, second leg only after first fills) under `broker_execution_lock`, and records fills with `status_override="PROFIT_TARGET_CLOSED"`.
+* **Tier 2 — Alpha FSM Leg-by-Leg Execution (`09:36+ IST`)**:
+  - If portfolio profit targets are not triggered (or if one leg has already exited outside the opening window), Alpha FSM + exit managers (`Tuesday/Thursday-Fno-Exit-Orders-V1.py`) govern each active leg independently across Upstox, Angel One, and Kotak Neo:
     - **Harvest (+50% profit or extrinsic risk covered)**: Transitions leg to `HARVESTED_CLOSED` $\rightarrow$ Immediate Market Sell.
     - **Dynamic Trailing Stop**: Ratchets upward with `peak_ltp` (25% Tue/Wed, 18% Thu/Fri, 10% Mon). If LTP falls below trailing stop $\rightarrow$ transitions to `TRAILING_STOP_CLOSED` $\rightarrow$ Immediate Market Sell.
     - **Salvage Stop**: Prevents runaway losses on the losing leg $\rightarrow$ transitions to `SALVAGED_CLOSED` $\rightarrow$ Immediate Market Sell.
@@ -105,12 +110,22 @@ flowchart TD
         LegManual --> StateCheck
         BothManual --> Complete["Trading Complete: Zero Broker Orders Placed"]
 
-        StateCheck --> TwoActive{"Are BOTH Legs<br/>Still ACTIVE?"}
+        StateCheck --> OpenWin{"Opening Volatility Window?<br/>(09:15-09:35 IST default)"}
 
-        TwoActive -->|YES| Target20{"Check Combined Strangle Peak:<br/>CE_LTP + PE_LTP >= 1.20 * Entry?"}
+        OpenWin -->|"YES (cycle_pl_monitor owns exit)"| OpenLegs{"Active Legs Count?"}
+        OpenLegs -->|2 Active| OpenDual{"Combined P&L > 30.0%?"}
+        OpenLegs -->|1 Active| OpenSingle{"Open Leg P&L >= 50.0%?"}
+        OpenDual -->|YES| ClosePT["LOCK PROFITS: Cancel Open Orders<br/>Sequential MARKET SELL -> PROFIT_TARGET_CLOSED"]
+        OpenDual -->|NO| KeepHolding
+        OpenSingle -->|YES| ClosePT
+        OpenSingle -->|NO| KeepHolding
+
+        OpenWin -->|NO: Regular Hours 09:36+ IST| TwoActive{"Are BOTH Legs<br/>Still ACTIVE?"}
+
+        TwoActive -->|YES| Target20{"Check Combined Strangle Peak:<br/>Combined P&L >= 20.0%?"}
         TwoActive -->|NO: One Leg Closed| AlphaFSM["Evaluate Alpha FSM on Remaining ACTIVE Leg"]
 
-        Target20 -->|YES: +20% Reached| Close20["LOCK PROFITS: Transition Both Legs -> PROFIT_TARGET_CLOSED<br/>Publish mode=immediate Exit Authorizations<br/>Exit Manager executes Immediate Market SELL for Both"]
+        Target20 -->|YES: +20% Reached| Close20["LOCK PROFITS: Cycle Square-Off / Publish EXIT_BOTH<br/>-> PROFIT_TARGET_CLOSED"]
         Target20 -->|NO| AlphaFSM
 
         AlphaFSM --> PivotAdv{"Pivot Advisory Active?<br/>(PIVOT_ACCEL_ENABLED=true)"}
@@ -124,6 +139,7 @@ flowchart TD
         FSMTrigger -->|NO| KeepHolding["Retain Leg as ACTIVE<br/>Update Peak LTP & Trailing SL Math<br/>NO Redis Keys Created (Exit Manager Skips)"]
     end
 
+    ClosePT --> Complete
     Close20 --> Complete
     AuthLeg --> CheckCycleEnd{"Are Both Legs Now Closed?"}
     KeepHolding --> Loop
@@ -142,8 +158,8 @@ flowchart TD
 | **`common/fsm_strategy.py`** | Pure decision engine. Evaluates tick prices against dynamic trailing stop, salvage, harvest, and pivot zones. Updates FSM state. | None (Emits state transitions only). |
 | **`common/profit_monitor.py`** | Monitors combined strangle profit against +20% threshold. If reached while both legs are active, initiates full strangle closure. | Authorizes exit in Redis; delegates actual order execution to exit manager. |
 | **`scripts/auto_record_manual_exit.py`** | Ground truth position reconciler. Detects operator manual broker fills, updates SQLite DB to `MANUAL_CLOSED`, purges Redis authorization and trailing keys. | None (Reconciler only; never places orders). |
-| **`Tuesday-Fno-Exit-Orders-V1.py` / `Thursday-Fno-Exit-Orders-V1.py`** | Pure execution executor. Inspects live broker positions and Redis authorization keys. When `_redis_mode == "immediate"`, executes market sell. | Places **MARKET SELL** orders for authorized legs only. Cancels orphan orders. |
-| **`scripts/cycle_pl_monitor.py`** | Read-only per-cycle P&L monitor. Displays real-time breakdown of open/sold legs, entry prices, exit prices, and realized/unrealized P&L. | **Strictly Read-Only**. Never writes to DB/Redis; never places orders. |
+| **`Tuesday-Fno-Exit-Orders-V1.py` / `Thursday-Fno-Exit-Orders-V1.py`** | Multi-broker execution executor (Upstox, Angel One, Kotak Neo). Defers during `is_opening_volatility_window_ist()` (`09:15–09:35 IST`); from `09:36 IST` onward inspects live broker positions and Redis authorization keys under `broker_execution_lock`. | Places **MARKET SELL** orders for authorized legs and manages trailing SL-M orders. Cancels orphan orders. |
+| **`scripts/cycle_pl_monitor.py`** | Dual-mode per-cycle P&L monitor & profit-target executor. Runs read-only P&L reports by default (`--table`/`--json`); with `--profit-exit --execute`, owns `09:15–09:35 IST` every 1 min (`>30%` 2-leg / `>=50%` 1-leg) and runs every 4 min from `09:39 IST` (`>=20%`). | Read-only by default. With `--profit-exit --execute`: acquires `broker_execution_lock`, cancels open cycle orders, executes sequential MARKET SELLs, and records fills via `auto_record_manual_exit`. |
 
 ---
 
@@ -152,8 +168,8 @@ flowchart TD
 The current codebase has been verified against all 6 rules:
 
 1. **Rule 1 (BUY Idempotency)**: Verified in `common/entry_order_manager.py:check_duplicate_entry_guard()` and `strategies/weekly_option_collector.py:515-590`. Verified by unit tests in `tests/test_daily_buy_triggers_and_idempotency.py`.
-2. **Rule 2 (Dual-Tier Exit Hierarchy)**: Verified in `common/profit_monitor.py:560-633` (20% strangle lock) and `common/fsm_strategy.py:340-550` (Alpha FSM leg exits). Verified by unit tests in `tests/test_profit_target_exit.py`.
-3. **Rule 3 (Absolute Exit Authorization Gating)**: Verified in `scripts/Tuesday-Fno-Exit-Orders-V1.py:1320-1350` and `scripts/Thursday-Fno-Exit-Orders-V1.py:1480-1510`. Unauthorized legs receive `authorization_skipped`. Pre-authorizations in `register_manual_entry.py` are removed.
+2. **Rule 2 (Three-Tier Exit Hierarchy)**: Verified in `scripts/cycle_pl_monitor.py` (Tier 0 opening volatility rules + Tier 1 combined square-off), `common/profit_monitor.py` (20% strangle lock with `defer_opening_window`), `common/calendar_utils.py:is_opening_volatility_window_ist()`, and `common/fsm_strategy.py` (Tier 2 Alpha FSM leg exits). Verified by unit tests in `tests/test_cycle_pl_monitor.py`, `tests/test_profit_target_exit.py`, and `tests/test_calendar_utils.py`.
+3. **Rule 3 (Absolute Exit Authorization Gating)**: Verified in `scripts/Tuesday-Fno-Exit-Orders-V1.py` and `scripts/Thursday-Fno-Exit-Orders-V1.py` (including opening-window deferral guard). Unauthorized legs receive `authorization_skipped`. Pre-authorizations in `register_manual_entry.py` are removed.
 4. **Rule 4 (Pivot Advisory)**: Verified in `common/fsm_strategy.py:258` (`pivot_accel_enabled: bool = False`) and `config.py`. Shadow telemetry active; live acceleration only if explicitly enabled. Verified by unit tests in `tests/test_fsm_pivot_acceleration.py`.
 5. **Rule 5 (Single Leg Manual Exit)**: Verified in `scripts/auto_record_manual_exit.py:180-310`. Exact contract identity match (`strike`, `expiry`, `broker`) prevents false cross-track misattributions. The active surviving leg remains under Alpha FSM. Verified by unit tests in `tests/test_broker_manual_exit_reconciliation.py`.
 6. **Rule 6 (Both Legs Manual Exit)**: Verified in `scripts/auto_record_manual_exit.py:360-375` (`both_legs_closed` marks cycle `closed` in DB). Exit managers and 20% profit monitor detect zero net position / closed cycle and suppress duplicate broker orders.

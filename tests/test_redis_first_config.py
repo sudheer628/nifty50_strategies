@@ -220,3 +220,47 @@ def test_tuesday_collector_lots_from_redis(redis_cfg):
     mock_place, snap, unified = _tuesday_collector_live_buy({"LOTS_TUESDAY": "1"}, fill_qty=130)
     assert [c.kwargs["quantity"] for c in mock_place.call_args_list] == [130, 130]
     assert snap["entry_qty"] == 130
+
+
+# ---------------------------------------------------------------------------
+# Opening-window & profit-exit parameters (Redis -> .env -> default)
+# ---------------------------------------------------------------------------
+
+def test_opening_window_config_keys_registered():
+    for key in ("PROFIT_TARGET_EXIT_PCT", "OPENING_DUAL_LEG_MIN_PCT", "OPENING_SINGLE_LEG_MIN_PCT", "OPENING_WINDOW_END_IST"):
+        assert key in config.REDIS_CONFIG_KEYS
+
+
+def test_opening_window_end_ist_resolution_and_validation(redis_cfg, caplog):
+    # Default when neither Redis nor env sets an override (conftest pins 09:35; verify pop falls back to default)
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("OPENING_WINDOW_END_IST", None)
+        assert config.get_opening_window_end_ist() == (9, 35)
+
+    # Redis overrides .env; accepts HH:MM and HHMM
+    redis_cfg.set("OPENING_WINDOW_END_IST", "09:40")
+    with patch.dict(os.environ, {"OPENING_WINDOW_END_IST": "09:35"}):
+        assert config.get_opening_window_end_ist() == (9, 40)
+
+    redis_cfg.set("OPENING_WINDOW_END_IST", "0939")
+    assert config.get_opening_window_end_ist() == (9, 39)
+
+    # Invalid or out-of-session Redis value warns and falls back to .env
+    redis_cfg.set("OPENING_WINDOW_END_IST", "08:59")
+    with patch.dict(os.environ, {"OPENING_WINDOW_END_IST": "09:37"}), \
+         caplog.at_level(logging.WARNING, logger="nifty50_strategies"):
+        assert config.get_opening_window_end_ist() == (9, 37)
+    assert "Ignoring invalid OPENING_WINDOW_END_IST" in caplog.text
+
+    redis_cfg.set("OPENING_WINDOW_END_IST", "not-a-time")
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("OPENING_WINDOW_END_IST", None)
+        assert config.get_opening_window_end_ist() == (9, 35)
+
+
+def test_opening_profit_thresholds_from_redis(redis_cfg):
+    redis_cfg.set("OPENING_DUAL_LEG_MIN_PCT", "35.5")
+    redis_cfg.set("OPENING_SINGLE_LEG_MIN_PCT", "60")
+    with patch.dict(os.environ, {"OPENING_DUAL_LEG_MIN_PCT": "30.0", "OPENING_SINGLE_LEG_MIN_PCT": "50.0"}):
+        assert config.get_config_float("OPENING_DUAL_LEG_MIN_PCT", 30.0, min_value=0.0) == 35.5
+        assert config.get_config_float("OPENING_SINGLE_LEG_MIN_PCT", 50.0, min_value=0.0) == 60.0

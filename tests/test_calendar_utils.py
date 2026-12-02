@@ -180,6 +180,12 @@ class TestCalendarUtils(unittest.TestCase):
             self.assertFalse(is_opening_volatility_window_ist(datetime(2026, 12, 2, 4, 6, 0, tzinfo=timezone.utc)))    # 09:36:00 IST
             self.assertFalse(is_opening_volatility_window_ist(datetime(2026, 12, 5, 3, 50, 0, tzinfo=timezone.utc)))   # Saturday 09:20 IST
 
+        # Custom OPENING_WINDOW_END_IST override extends window dynamically
+        with patch("common.calendar_utils.check_nse_holiday", return_value=False), \
+             patch.dict(os.environ, {"OPENING_WINDOW_END_IST": "09:39"}):
+            self.assertTrue(is_opening_volatility_window_ist(datetime(2026, 12, 2, 4, 9, 30, tzinfo=timezone.utc)))    # 09:39:30 IST
+            self.assertFalse(is_opening_volatility_window_ist(datetime(2026, 12, 2, 4, 10, 0, tzinfo=timezone.utc)))   # 09:40:00 IST
+
 
 if __name__ == "__main__":
     unittest.main()

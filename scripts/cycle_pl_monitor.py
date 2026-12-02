@@ -1,22 +1,36 @@
 #!/usr/bin/env python3
 """
-Read-only P&L monitor for one strategy cycle (Tuesday OR Thursday).
+Per-cycle P&L monitor & combined profit-target square-off executor (Tuesday OR Thursday).
 
 Usage:
+    # Read-only monitoring (default — never mutates DB, Redis, or broker):
     .venv/bin/python scripts/cycle_pl_monitor.py --thursday
     .venv/bin/python scripts/cycle_pl_monitor.py --tuesday --watch 60
     .venv/bin/python scripts/cycle_pl_monitor.py --thursday --json
+
+    # Profit-target square-off (--profit-exit is dry-run unless --execute is passed):
+    .venv/bin/python scripts/cycle_pl_monitor.py --tuesday --profit-exit
+    .venv/bin/python scripts/cycle_pl_monitor.py --tuesday --profit-exit --execute
 
 Data sources (in order of trust):
   * BUY leg identity and buy price  -> local DB (strategy_buy_snapshots), selected by track tag
   * Open / sold status and quantity -> broker positions and order book (live)
   * Sold price for legs sold today  -> broker order book (SELL orders, filled qty, avg price)
   * Current LTP of open legs        -> broker quote API (live)
-  * Sold price for legs sold on an earlier day -> local DB (strategy_hourly_data FSM exit price).
+  * Sold price for legs sold on an earlier day -> local DB / active snapshot FSM exit price.
     If that is also missing, the script exits with code 2 ("insufficient data").
 
-SAFETY: this script never writes to the DB or Redis, and never places, modifies or
-cancels orders. It only calls fetch_positions, fetch_order_book and fetch_ltp.
+Exit threshold rules & Redis configurability (Redis -> .env -> code default):
+  * Opening volatility window (09:15 through OPENING_WINDOW_END_IST, default 09:35 IST):
+      - 2 active legs: combined cycle P&L strictly > OPENING_DUAL_LEG_MIN_PCT (default 30.0%)
+      - 1 active leg:  open leg's own P&L >= OPENING_SINGLE_LEG_MIN_PCT (default 50.0%)
+  * Regular hours (outside opening window):
+      - combined cycle P&L >= --threshold (or PROFIT_TARGET_EXIT_PCT, default 20.0%)
+
+SAFETY: Without `--profit-exit --execute`, this script never writes to the DB or Redis, and
+never places, modifies, or cancels orders. Live execution acquires `broker_execution_lock`,
+cancels open orders belonging to the cycle, places sequential MARKET SELL orders (higher-P&L
+leg first), waits for fill confirmation, and records fills via `auto_record_manual_exit`.
 """
 
 from __future__ import annotations
@@ -522,13 +536,30 @@ PROFIT_EXIT_TAG = "PT20-SQ"
 PROFIT_EXIT_REASON = "PROFIT_TARGET_20PCT_SQUAREOFF"
 PROFIT_EXIT_REASON_OPENING = "OPENING_VOLATILITY_PROFIT_SQUAREOFF"
 MARKET_OPEN_IST = (9, 15)
-OPENING_WINDOW_END_IST = (9, 35)
+DEFAULT_PROFIT_THRESHOLD_PCT = 20.0
 OPENING_DUAL_LEG_MIN_PCT = 30.0
 OPENING_SINGLE_LEG_MIN_PCT = 50.0
 MARKET_CLOSE_IST = (15, 30)
 FILL_POLL_SECONDS = 2.0
 FILL_POLL_ATTEMPTS = 15
 TRACK_AUTO_STRATEGY = {"tuesday": "5day_strategy", "thursday": "3day_strategy"}
+
+
+def _opening_window_config() -> tuple[tuple[int, int], float, float]:
+    """Resolve (end_hm, dual_leg_min_pct, single_leg_min_pct) from Redis -> .env -> defaults."""
+    from config import get_config_float, get_opening_window_end_ist
+
+    end_hm = get_opening_window_end_ist()
+    dual_pct = get_config_float("OPENING_DUAL_LEG_MIN_PCT", OPENING_DUAL_LEG_MIN_PCT, min_value=0.0)
+    single_pct = get_config_float("OPENING_SINGLE_LEG_MIN_PCT", OPENING_SINGLE_LEG_MIN_PCT, min_value=0.0)
+    return end_hm, dual_pct, single_pct
+
+
+def _regular_profit_threshold_pct() -> float:
+    """Resolve regular-hours combined P&L target % from Redis -> .env -> default (20.0)."""
+    from config import PROFIT_TARGET_EXIT_PCT, get_config_float
+
+    return get_config_float("PROFIT_TARGET_EXIT_PCT", PROFIT_TARGET_EXIT_PCT, min_value=0.0)
 
 
 def _is_market_open_ist(now: Optional[datetime] = None) -> bool:
@@ -538,7 +569,7 @@ def _is_market_open_ist(now: Optional[datetime] = None) -> bool:
 
 
 def _is_opening_window_ist(now: Optional[datetime] = None) -> bool:
-    """Return True only when explicit `now` falls in 09:15-09:35 IST on an active trading day."""
+    """Return True only when explicit `now` falls inside the configured opening window (default 09:15-09:35 IST)."""
     if now is None:
         return False
     from common.calendar_utils import is_opening_volatility_window_ist
@@ -576,9 +607,9 @@ def plan_profit_exit(result: Dict[str, Any], threshold_pct: float, now: Optional
     Decide what to sell.
 
     - Regular hours (or `now is None`): combined cycle P&L >= threshold_pct (default 20%).
-    - Opening window (09:15-09:35 IST):
-        * Both legs active: combined cycle P&L strictly > 30.0%.
-        * One leg active: active leg's own P&L >= 50.0%.
+    - Opening window (09:15 through OPENING_WINDOW_END_IST, default 09:35 IST):
+        * Both legs active: combined cycle P&L strictly > OPENING_DUAL_LEG_MIN_PCT (default 30.0%).
+        * One leg active: active leg's own P&L >= OPENING_SINGLE_LEG_MIN_PCT (default 50.0%).
     """
     legs = result["legs"]
     active = [l for l in legs.values() if l["open_qty"] > 0]
@@ -587,9 +618,10 @@ def plan_profit_exit(result: Dict[str, Any], threshold_pct: float, now: Optional
         return {"action": "none", "reason": "no active leg at broker"}
 
     if _is_opening_window_ist(now):
-        window = "opening_0915_0935"
+        end_hm, dual_min_pct, single_min_pct = _opening_window_config()
+        window = f"opening_0915_{end_hm[0]:02d}{end_hm[1]:02d}"
         if len(active) >= 2:
-            req_pct = OPENING_DUAL_LEG_MIN_PCT
+            req_pct = dual_min_pct
             metric_pct = combined_pct
             if metric_pct <= req_pct:
                 return {
@@ -604,7 +636,7 @@ def plan_profit_exit(result: Dict[str, Any], threshold_pct: float, now: Optional
                     ),
                 }
         else:
-            req_pct = OPENING_SINGLE_LEG_MIN_PCT
+            req_pct = single_min_pct
             metric_pct = _open_leg_profit_pct(active[0], fallback=combined_pct)
             if metric_pct < req_pct:
                 return {
@@ -734,10 +766,12 @@ def _cancel_and_confirm(view: "BrokerView", orders: List[Dict[str, Any]]) -> Dic
             "confirmed": all(v == "cancelled" for v in final.values())}
 
 
-def run_profit_exit(track: str, threshold_pct: float = 20.0, execute: bool = False,
+def run_profit_exit(track: str, threshold_pct: Optional[float] = None, execute: bool = False,
                     broker_name: Optional[str] = None, cycle_id: Optional[str] = None,
                     now: Optional[datetime] = None) -> Dict[str, Any]:
     now = now or datetime.now(IST)
+    if threshold_pct is None:
+        threshold_pct = _regular_profit_threshold_pct()
 
     # 0. Exchange holiday: stop before any broker call for the day.
     if _market_holiday_flag() == "yes":
@@ -812,7 +846,7 @@ def run_profit_exit(track: str, threshold_pct: float = 20.0, execute: bool = Fal
 
         # 4. Sequential square-off: higher-P&L leg first; second leg only after the first is confirmed filled.
         expiry_iso = _expiry_iso(result["expiry"])
-        exit_reason = PROFIT_EXIT_REASON_OPENING if window_label == "opening_0915_0935" else PROFIT_EXIT_REASON
+        exit_reason = PROFIT_EXIT_REASON_OPENING if window_label.startswith("opening_") else PROFIT_EXIT_REASON
         fills = []
         for step in plan["sequence"]:
             qty_now = _fresh_open_qty(view, step["instrument_token"])
@@ -894,8 +928,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="Repeat every N seconds until interrupted (e.g. 60)")
     parser.add_argument("--table", action="store_true", help="Print a human-readable table instead of JSON")
     parser.add_argument("--profit-exit", action="store_true",
-                        help="Check the combined profit threshold and square off. Dry-run unless --execute.")
-    parser.add_argument("--threshold", type=float, default=20.0, help="Combined P&L %% threshold (default 20)")
+                        help="Check the profit threshold (opening window or regular hours) and square off. Dry-run unless --execute.")
+    parser.add_argument("--threshold", type=float, default=None,
+                        help="Regular-hours combined P&L %% threshold (default: Redis/env PROFIT_TARGET_EXIT_PCT or 20)")
     parser.add_argument("--execute", action="store_true",
                         help="With --profit-exit: actually send MARKET SELL orders and record fills.")
     args = parser.parse_args(argv)

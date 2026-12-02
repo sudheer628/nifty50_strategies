@@ -503,7 +503,7 @@ def evaluate_peak_profit(
             f"New peak (+{combined_pnl_pct:.1f}%{ext_note} / +{combined_pnl_pts:.1f} pts) is below minimum {profit_target_pct:.1f}% threshold",
         )
 
-    # Opening volatility window deferral (09:15-09:35 IST): cycle_pl_monitor owns exits
+    # Opening volatility window deferral (09:15 through OPENING_WINDOW_END_IST, default 09:35 IST): cycle_pl_monitor owns exits
     if defer_opening_window:
         from common.calendar_utils import is_opening_volatility_window_ist
         tick_dt = datetime.fromtimestamp(current_ts, tz=timezone.utc)
