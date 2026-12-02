@@ -718,6 +718,7 @@ def test_opening_window_single_leg_requires_50_pct_on_open_leg(monkeypatch):
 
 def test_main_profit_exit_emits_timestamped_logs_and_valid_json(tmp_path, monkeypatch, capsys):
     import io
+    import json as _json
 
     _setup(
         tmp_path,
@@ -735,7 +736,7 @@ def test_main_profit_exit_emits_timestamped_logs_and_valid_json(tmp_path, monkey
     rc = m.main(["--thursday", "--profit-exit"])
     assert rc == 0
     captured = capsys.readouterr()
-    parsed = json.loads(captured.out)
+    parsed = _json.loads(captured.out)
     assert parsed["track"] == "thursday"
     logged = log_buf.getvalue()
     assert "[CYCLE-PL][THURSDAY]" in logged

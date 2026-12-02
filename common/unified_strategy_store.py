@@ -288,6 +288,50 @@ def strategy_lock(filepath: Optional[str] = None):
         entry["thread_lock"].release()
 
 
+@contextmanager
+def broker_execution_lock(broker_name: str, timeout: int = 90, max_wait: float = 10.0):
+    """
+    Acquire cross-process Redis broker execution lock (`fno:lock:broker:{broker}`) if Redis is active.
+    If Redis is unavailable/unconfigured (e.g., offline unit tests), yields True gracefully.
+    """
+    r = None
+    try:
+        r = get_redis_client()
+    except Exception:
+        r = None
+
+    if not r:
+        yield True
+        return
+
+    lock_key = f"fno:lock:broker:{broker_name}"
+    tok = str(uuid.uuid4())
+    acquired = False
+    deadline = time.time() + max_wait
+    while time.time() < deadline:
+        try:
+            if r.set(lock_key, tok, nx=True, ex=timeout):
+                acquired = True
+                break
+        except Exception as exc:
+            logger.warning("Broker lock '%s' unavailable (%s); continuing unlocked.", lock_key, exc)
+            yield True
+            return
+        time.sleep(0.2)
+
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                r.eval(
+                    'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end',
+                    1, lock_key, tok,
+                )
+            except Exception as exc:
+                logger.warning("Failed to release broker lock '%s': %s", lock_key, exc)
+
+
 def load_active_strategies(filepath: Optional[str] = None) -> Dict[str, Any]:
     """
     Load the unified active strategies JSON file under a safe process lock.

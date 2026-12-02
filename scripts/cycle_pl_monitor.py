@@ -24,14 +24,12 @@ from __future__ import annotations
 import argparse
 import glob
 import json
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import logging
 import os
 import sqlite3
 import sys
 import time
-import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -704,51 +702,6 @@ def _market_holiday_flag() -> Optional[str]:
     return str(val).strip().lower() if val is not None else None
 
 
-@contextmanager
-def _broker_lock_if_available(broker_name: str, timeout: int = 90, max_wait: float = 10.0):
-    """
-    Acquire cross-process broker execution lock (`fno:lock:broker:{broker}`) if Redis is active.
-    If Redis is unavailable/unconfigured (e.g., offline unit tests), yields True gracefully.
-    """
-    r = None
-    try:
-        from config import get_redis_client
-        r = get_redis_client()
-    except Exception:
-        r = None
-
-    if not r:
-        yield True
-        return
-
-    lock_key = f"fno:lock:broker:{broker_name}"
-    tok = str(uuid.uuid4())
-    acquired = False
-    deadline = time.time() + max_wait
-    while time.time() < deadline:
-        try:
-            if r.set(lock_key, tok, nx=True, ex=timeout):
-                acquired = True
-                break
-        except Exception as exc:
-            logger.warning("[CYCLE-PL] Broker lock unavailable (%s); continuing unlocked.", exc)
-            yield True
-            return
-        time.sleep(0.2)
-
-    try:
-        yield acquired
-    finally:
-        if acquired:
-            try:
-                r.eval(
-                    'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end',
-                    1, lock_key, tok,
-                )
-            except Exception as exc:
-                logger.warning("[CYCLE-PL] Failed to release broker lock '%s': %s", lock_key, exc)
-
-
 def _cancel_and_confirm(view: "BrokerView", orders: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Cancel the cycle's open orders and wait until each one is confirmed cancelled."""
     from common.broker_adapters import OPEN_ORDER_STATUSES, TERMINAL_CANCELLED_STATUSES, normalize_order_status
@@ -839,7 +792,9 @@ def run_profit_exit(track: str, threshold_pct: float = 20.0, execute: bool = Fal
         out["action"] = "refused_market_closed"
         return out
 
-    with _broker_lock_if_available(broker_name) as lock_acquired:
+    from common.unified_strategy_store import broker_execution_lock
+
+    with broker_execution_lock(broker_name) as lock_acquired:
         if not lock_acquired:
             logger.warning("[CYCLE-PL][%s] Broker execution lock '%s' busy; skipping tick safely.", track.upper(), broker_name)
             out["action"] = "aborted_broker_lock_held"

@@ -111,6 +111,7 @@ class StandalonePeakMonitorTests(unittest.TestCase):
             dry_run=False,
             fsm_state="DUAL_LONG",
             fsm_total_gainloss=25.0,
+            defer_opening_window=True,
         )
 
     @patch("strategies.peak_profit_monitor.check_nse_holiday", return_value=False)
