@@ -296,6 +296,7 @@ def evaluate_peak_profit(
     track: Optional[str] = None,
     redis_client: Optional[Any] = None,
     active_strategies_filepath: Optional[str] = None,
+    defer_opening_window: bool = False,
 ) -> Tuple[Dict[str, Any], bool, str]:
     """
     Evaluate current strangle profit against the cycle's high-water mark.
@@ -501,6 +502,18 @@ def evaluate_peak_profit(
             False,
             f"New peak (+{combined_pnl_pct:.1f}%{ext_note} / +{combined_pnl_pts:.1f} pts) is below minimum {profit_target_pct:.1f}% threshold",
         )
+
+    # Opening volatility window deferral (09:15-09:35 IST): cycle_pl_monitor owns exits
+    if defer_opening_window:
+        from common.calendar_utils import is_opening_volatility_window_ist
+        tick_dt = datetime.fromtimestamp(current_ts, tz=timezone.utc)
+        if is_opening_volatility_window_ist(tick_dt):
+            _persist_peak(peak_state)
+            return (
+                peak_state,
+                False,
+                f"Profit exit deferred during opening volatility window 09:15-09:35 IST (+{combined_pnl_pct:.1f}% / +{combined_pnl_pts:.1f} pts); cycle_pl_monitor owns exits",
+            )
 
     # 20% Profit Target Exit Rule:
     # Requires BOTH legs to be currently ACTIVE.

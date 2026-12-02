@@ -154,6 +154,7 @@ def monitor_once(force: bool = False, no_alert: bool = False, no_email: bool = F
             "dry_run": dry_run,
             "fsm_state": fsm_state,
             "fsm_total_gainloss": fsm_total_gainloss,
+            "defer_opening_window": True,
         }
         if track.lower() == "thursday":
             eval_kwargs["snapshot_filepath"] = snapshot_file

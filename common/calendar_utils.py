@@ -229,6 +229,32 @@ def is_thursday_strategy_active_day(target_date: Optional[date] = None) -> bool:
     return False
 
 
+def is_opening_volatility_window_ist(ref_dt: Optional[datetime] = None) -> bool:
+    """
+    Return True during the 09:15 - 09:35 IST opening volatility window on weekdays
+    (inclusive of the 09:35 minute: 09:15:00 through 09:35:59 IST).
+    Returns False on weekends, exchange holidays, or outside 09:15-09:35 IST.
+    """
+    from datetime import timezone
+    try:
+        from zoneinfo import ZoneInfo
+        ist_tz = ZoneInfo("Asia/Kolkata")
+    except ImportError:
+        import pytz
+        ist_tz = pytz.timezone("Asia/Kolkata")
+
+    now = ref_dt or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now_ist = now.astimezone(ist_tz)
+
+    if now_ist.weekday() >= 5 or check_nse_holiday(now_ist.date()):
+        return False
+
+    hm = (now_ist.hour, now_ist.minute)
+    return (9, 15) <= hm <= (9, 35)
+
+
 def get_thursday_strategy_cycle_role(target_date: Optional[date] = None) -> str:
     """
     Returns designated role for target_date in the 3-day Thursday strategy lifecycle:

@@ -928,6 +928,7 @@ def collect_once(force_static: bool = False, force_entry: bool = False, dry_run:
             fsm_total_gainloss=updated_fsm.get("total_gainloss"),
             snapshot_filepath=THURSDAY_SNAPSHOT_FILE,
             track_label=PEAK_TRACK_LABEL,
+            defer_opening_window=True,
         )
         curr_pnl = calculate_effective_strangle_pnl(
             latest_snapshot, call_buy_price, call_ltp, put_buy_price, put_ltp

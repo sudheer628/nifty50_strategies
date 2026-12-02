@@ -2793,6 +2793,17 @@ def main() -> int:
             }, indent=2))
             return 0
 
+        # Opening Volatility Guard: cycle_pl_monitor owns 09:15 - 09:35 IST exits exclusively
+        from common.calendar_utils import is_opening_volatility_window_ist
+        if is_opening_volatility_window_ist():
+            logger.info("Opening volatility window (09:15-09:35 IST) active; deferring to cycle_pl_monitor.")
+            print(json.dumps({
+                "status": "opening_window_deferred",
+                "cycle": CYCLE_NAME,
+                "message": "09:15-09:35 IST exits are managed exclusively by cycle_pl_monitor",
+            }, indent=2))
+            return 0
+
     # 3. Dynamic Broker Selection per Strategy Cycle
     configured_broker = (args.broker or get_broker_for_track(CYCLE_TRACK)).lower().strip()
     stored_broker = get_active_strategy_broker(CYCLE_TRACK)

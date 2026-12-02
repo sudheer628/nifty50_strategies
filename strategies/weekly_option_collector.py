@@ -1041,6 +1041,7 @@ def collect_once(force_static: bool = False, force_entry: bool = False, dry_run:
             dry_run=dry_run,
             fsm_state=updated_fsm.get("state"),
             fsm_total_gainloss=updated_fsm.get("total_gainloss"),
+            defer_opening_window=True,
         )
         curr_pnl = calculate_effective_strangle_pnl(
             latest_snapshot, call_buy_price, call_ltp, put_buy_price, put_ltp

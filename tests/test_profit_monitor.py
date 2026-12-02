@@ -1086,6 +1086,42 @@ class ProfitMonitorTests(unittest.TestCase):
         self.assertEqual(pnl["combined_pnl_pts"], -21.25)
         self.assertEqual(pnl["combined_pnl_pct"], -4.13)
 
+    @patch("common.calendar_utils.check_nse_holiday", return_value=False)
+    @patch("common.profit_monitor.update_active_peak_state")
+    @patch("common.profit_monitor.on_new_peak")
+    def test_defer_opening_window_suppresses_20pct_dispatch_during_0915_0935(self, mock_on_peak, mock_save_peak, _mock_hol):
+        from datetime import datetime, timezone
+        ts_0920_ist = int(datetime(2026, 12, 2, 3, 50, 0, tzinfo=timezone.utc).timestamp())  # 09:20 IST
+        snapshot = dict(self.mock_snapshot)
+        snapshot["peak_profit"] = {
+            "peak_pnl_pts": 0.0,
+            "peak_pnl_pct": 0.0,
+            "peak_pnl_inr": 0.0,
+            "peak_timestamp": TS_TUE_0930,
+            "last_notified_pts": None,
+            "last_notified_pct": None,
+            "last_notified_timestamp": None,
+            "alerts_sent_today": 0,
+            "last_alert_date": "2026-12-02",
+        }
+        state, triggered, msg = evaluate_peak_profit(
+            snapshot=snapshot,
+            nifty_ltp=24950.0,
+            call_strike=25000,
+            call_ltp=140.0,
+            call_buy=100.0,
+            put_strike=24800,
+            put_ltp=110.0,
+            put_buy=100.0,
+            current_ts=ts_0920_ist,
+            defer_opening_window=True,
+        )
+        self.assertFalse(triggered)
+        self.assertIn("09:15-09:35", msg)
+        self.assertEqual(state["peak_pnl_pct"], 25.0)
+        mock_on_peak.assert_not_called()
+        self.assertTrue(mock_save_peak.called)
+
 
 if __name__ == "__main__":
     unittest.main()

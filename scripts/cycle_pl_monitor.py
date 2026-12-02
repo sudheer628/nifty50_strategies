@@ -24,11 +24,14 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import logging
 import os
 import sqlite3
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -37,6 +40,21 @@ if REPO_ROOT not in sys.path:
 
 SQLITE_DIR = os.environ.get("SQLITE_STRATEGIES_DIR", "/home/ubuntu/sqlite/strategies")
 IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _get_logger() -> logging.Logger:
+    """Return a timestamped logger matching nifty50_strategies stderr format."""
+    log = logging.getLogger("nifty50_strategies")
+    if not log.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+        log.addHandler(handler)
+        log.setLevel(logging.INFO)
+        log.propagate = False
+    return log
+
+
+logger = _get_logger()
 
 TRACKS = {
     "tuesday": {
@@ -263,11 +281,18 @@ def value_leg(
             raise InsufficientData("Open leg has no live LTP from broker")
         unrealised = (ltp - buy_price) * open_qty
 
+    open_pl_pct = (
+        round((ltp - buy_price) / buy_price * 100.0, 2)
+        if (open_qty > 0 and buy_price > 0 and ltp is not None)
+        else None
+    )
+
     return {
         "buy_qty": buy_qty,
         "buy_price": buy_price,
         "open_qty": open_qty,
         "ltp": ltp,
+        "open_pl_pct": open_pl_pct,
         "sold_today_qty": sold_today_qty,
         "sold_today_avg": (sum(q * a for q, a, _ in sells_today) / sold_today_qty) if sold_today_qty else None,
         "prior_sold_qty": prior_qty,
@@ -497,7 +522,11 @@ def render(result: Dict[str, Any]) -> str:
 
 PROFIT_EXIT_TAG = "PT20-SQ"
 PROFIT_EXIT_REASON = "PROFIT_TARGET_20PCT_SQUAREOFF"
+PROFIT_EXIT_REASON_OPENING = "OPENING_VOLATILITY_PROFIT_SQUAREOFF"
 MARKET_OPEN_IST = (9, 15)
+OPENING_WINDOW_END_IST = (9, 35)
+OPENING_DUAL_LEG_MIN_PCT = 30.0
+OPENING_SINGLE_LEG_MIN_PCT = 50.0
 MARKET_CLOSE_IST = (15, 30)
 FILL_POLL_SECONDS = 2.0
 FILL_POLL_ATTEMPTS = 15
@@ -508,6 +537,25 @@ def _is_market_open_ist(now: Optional[datetime] = None) -> bool:
     now = now or datetime.now(IST)
     hm = (now.hour, now.minute)
     return now.weekday() < 5 and MARKET_OPEN_IST <= hm <= MARKET_CLOSE_IST
+
+
+def _is_opening_window_ist(now: Optional[datetime] = None) -> bool:
+    """Return True only when explicit `now` falls in 09:15-09:35 IST on an active trading day."""
+    if now is None:
+        return False
+    from common.calendar_utils import is_opening_volatility_window_ist
+    return is_opening_volatility_window_ist(now)
+
+
+def _open_leg_profit_pct(leg: Dict[str, Any], fallback: float = 0.0) -> float:
+    """Return open leg's own percentage return: (ltp - buy_price) / buy_price * 100."""
+    if leg.get("open_pl_pct") is not None:
+        return float(leg["open_pl_pct"])
+    buy_px = _f(leg.get("buy_price"))
+    ltp = leg.get("ltp")
+    if buy_px > 0 and ltp is not None:
+        return round((_f(ltp) - buy_px) / buy_px * 100.0, 2)
+    return float(fallback)
 
 
 def open_cycle_orders(broker: "BrokerView", leg_tokens: set, leg_symbols: set) -> List[Dict[str, Any]]:
@@ -525,19 +573,75 @@ def open_cycle_orders(broker: "BrokerView", leg_tokens: set, leg_symbols: set) -
     return found
 
 
-def plan_profit_exit(result: Dict[str, Any], threshold_pct: float) -> Dict[str, Any]:
-    """Decide what to sell. Combined P&L % is measured over both legs of the cycle."""
+def plan_profit_exit(result: Dict[str, Any], threshold_pct: float, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """
+    Decide what to sell.
+
+    - Regular hours (or `now is None`): combined cycle P&L >= threshold_pct (default 20%).
+    - Opening window (09:15-09:35 IST):
+        * Both legs active: combined cycle P&L strictly > 30.0%.
+        * One leg active: active leg's own P&L >= 50.0%.
+    """
     legs = result["legs"]
     active = [l for l in legs.values() if l["open_qty"] > 0]
     combined_pct = result["total_pl_pct"]
     if not active:
         return {"action": "none", "reason": "no active leg at broker"}
-    if combined_pct < threshold_pct:
-        return {"action": "none", "reason": f"combined P&L {combined_pct:+.2f}% below threshold {threshold_pct:.2f}%"}
+
+    if _is_opening_window_ist(now):
+        window = "opening_0915_0935"
+        if len(active) >= 2:
+            req_pct = OPENING_DUAL_LEG_MIN_PCT
+            metric_pct = combined_pct
+            if metric_pct <= req_pct:
+                return {
+                    "action": "none",
+                    "window": window,
+                    "open_legs": len(active),
+                    "threshold_pct": req_pct,
+                    "metric_pct": metric_pct,
+                    "reason": (
+                        f"opening window (both legs active): combined P&L {metric_pct:+.2f}% "
+                        f"must exceed {req_pct:.2f}%"
+                    ),
+                }
+        else:
+            req_pct = OPENING_SINGLE_LEG_MIN_PCT
+            metric_pct = _open_leg_profit_pct(active[0], fallback=combined_pct)
+            if metric_pct < req_pct:
+                return {
+                    "action": "none",
+                    "window": window,
+                    "open_legs": 1,
+                    "threshold_pct": req_pct,
+                    "metric_pct": metric_pct,
+                    "reason": (
+                        f"opening window (1 leg active: {active[0]['leg']}): open leg P&L "
+                        f"{metric_pct:+.2f}% below threshold {req_pct:.2f}%"
+                    ),
+                }
+    else:
+        window = "regular"
+        req_pct = threshold_pct
+        metric_pct = combined_pct
+        if metric_pct < req_pct:
+            return {
+                "action": "none",
+                "window": window,
+                "open_legs": len(active),
+                "threshold_pct": req_pct,
+                "metric_pct": metric_pct,
+                "reason": f"combined P&L {metric_pct:+.2f}% below threshold {req_pct:.2f}%",
+            }
+
     # Higher leg P&L first; a single active leg is sold regardless of its own sign.
     ordered = sorted(active, key=lambda l: l["leg_pl"], reverse=True)
     return {
         "action": "square_off",
+        "window": window,
+        "open_legs": len(active),
+        "threshold_pct": req_pct,
+        "metric_pct": metric_pct,
         "combined_pl_pct": combined_pct,
         "sequence": [
             {"leg": l["leg"], "symbol": l["symbol"], "strike": l["strike"], "opt_type": l["opt_type"],
@@ -600,6 +704,51 @@ def _market_holiday_flag() -> Optional[str]:
     return str(val).strip().lower() if val is not None else None
 
 
+@contextmanager
+def _broker_lock_if_available(broker_name: str, timeout: int = 90, max_wait: float = 10.0):
+    """
+    Acquire cross-process broker execution lock (`fno:lock:broker:{broker}`) if Redis is active.
+    If Redis is unavailable/unconfigured (e.g., offline unit tests), yields True gracefully.
+    """
+    r = None
+    try:
+        from config import get_redis_client
+        r = get_redis_client()
+    except Exception:
+        r = None
+
+    if not r:
+        yield True
+        return
+
+    lock_key = f"fno:lock:broker:{broker_name}"
+    tok = str(uuid.uuid4())
+    acquired = False
+    deadline = time.time() + max_wait
+    while time.time() < deadline:
+        try:
+            if r.set(lock_key, tok, nx=True, ex=timeout):
+                acquired = True
+                break
+        except Exception as exc:
+            logger.warning("[CYCLE-PL] Broker lock unavailable (%s); continuing unlocked.", exc)
+            yield True
+            return
+        time.sleep(0.2)
+
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                r.eval(
+                    'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end',
+                    1, lock_key, tok,
+                )
+            except Exception as exc:
+                logger.warning("[CYCLE-PL] Failed to release broker lock '%s': %s", lock_key, exc)
+
+
 def _cancel_and_confirm(view: "BrokerView", orders: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Cancel the cycle's open orders and wait until each one is confirmed cancelled."""
     from common.broker_adapters import OPEN_ORDER_STATUSES, TERMINAL_CANCELLED_STATUSES, normalize_order_status
@@ -639,6 +788,7 @@ def run_profit_exit(track: str, threshold_pct: float = 20.0, execute: bool = Fal
 
     # 0. Exchange holiday: stop before any broker call for the day.
     if _market_holiday_flag() == "yes":
+        logger.info("[CYCLE-PL][%s] Skipped: Redis is_market_holiday=yes", track)
         return {"action": "skipped_market_holiday", "track": track,
                 "note": "Redis is_market_holiday=yes; no broker calls made"}
 
@@ -652,14 +802,31 @@ def run_profit_exit(track: str, threshold_pct: float = 20.0, execute: bool = Fal
     symbols = {str(l["symbol"]).upper() for l in result["legs"].values() if l["symbol"]}
     open_orders = open_cycle_orders(view, tokens, symbols)
 
-    # 2. Threshold on combined P&L over both legs.
-    plan = plan_profit_exit(result, threshold_pct)
+    # 2. Evaluate exit threshold (09:15-09:35 IST opening rule vs regular hours).
+    plan = plan_profit_exit(result, threshold_pct, now=now)
+    eff_threshold = plan.get("threshold_pct", threshold_pct)
+    window_label = plan.get("window", "regular")
+    open_legs_cnt = plan.get("open_legs", 0)
+    evaluated_pct = plan.get("metric_pct", result["total_pl_pct"])
+
     out: Dict[str, Any] = {
-        "cycle_id": result["cycle_id"], "track": track, "threshold_pct": threshold_pct,
-        "combined_pl_pct": result["total_pl_pct"], "plan": plan,
+        "cycle_id": result["cycle_id"],
+        "track": track,
+        "window": window_label,
+        "open_legs": open_legs_cnt,
+        "threshold_pct": eff_threshold,
+        "evaluated_pl_pct": evaluated_pct,
+        "combined_pl_pct": result["total_pl_pct"],
+        "plan": plan,
         "open_cycle_orders": open_orders,
         "mode": "execute" if execute else "dry_run",
     }
+    logger.info(
+        "[CYCLE-PL][%s] cycle=%s broker=%s window=%s open_legs=%d eval_pl=%.2f%% combined_pl=%.2f%% threshold=%.2f%% action=%s reason=%s",
+        track.upper(), result["cycle_id"], broker_name, window_label, open_legs_cnt,
+        evaluated_pct, result["total_pl_pct"], eff_threshold, plan["action"],
+        plan.get("reason", "square_off"),
+    )
     if plan["action"] != "square_off":
         return out  # below threshold: open orders are reported only, never touched
     if not execute:
@@ -668,51 +835,67 @@ def run_profit_exit(track: str, threshold_pct: float = 20.0, execute: bool = Fal
             out["would_cancel"] = [o["order_id"] for o in open_orders]
         return out
     if not _is_market_open_ist(now):
+        logger.warning("[CYCLE-PL][%s] Refused execution outside market hours (%s IST).", track.upper(), now.strftime("%H:%M:%S"))
         out["action"] = "refused_market_closed"
         return out
 
-    # 3. Threshold met: cancel this cycle's open orders and confirm before any SELL.
-    if open_orders:
-        cancel = _cancel_and_confirm(view, open_orders)
-        out["cancel"] = cancel
-        if not cancel["confirmed"]:
-            out["action"] = "aborted_open_orders_not_cancelled"
+    with _broker_lock_if_available(broker_name) as lock_acquired:
+        if not lock_acquired:
+            logger.warning("[CYCLE-PL][%s] Broker execution lock '%s' busy; skipping tick safely.", track.upper(), broker_name)
+            out["action"] = "aborted_broker_lock_held"
             return out
 
-    # 4. Sequential square-off: higher-P&L leg first; second leg only after the first is confirmed filled.
-    expiry_iso = _expiry_iso(result["expiry"])
-    fills = []
-    for step in plan["sequence"]:
-        qty_now = _fresh_open_qty(view, step["instrument_token"])
-        if qty_now <= 0:
-            fills.append({"leg": step["leg"], "skipped": "not active at broker"})
-            continue
-        resp = _place_market_sell(view, step, qty_now)
-        if not resp.get("success"):
-            fills.append({"leg": step["leg"], "error": "order rejected", "response": resp})
-            break
-        fill = _wait_for_fill(view, resp.get("order_id"))
-        fill.update({"leg": step["leg"], "order_id": resp.get("order_id"), "qty_requested": qty_now})
-        fills.append(fill)
-        if fill["state"] != "filled" or fill["filled_qty"] != qty_now:
-            break  # do not start the second leg until the first is confirmed
+        # 3. Threshold met: cancel this cycle's open orders and confirm before any SELL.
+        if open_orders:
+            logger.info("[CYCLE-PL][%s] Cancelling %d open cycle order(s) before square-off.", track.upper(), len(open_orders))
+            cancel = _cancel_and_confirm(view, open_orders)
+            out["cancel"] = cancel
+            if not cancel["confirmed"]:
+                logger.warning("[CYCLE-PL][%s] Open order cancellation not confirmed; aborting SELL.", track.upper())
+                out["action"] = "aborted_open_orders_not_cancelled"
+                return out
 
-        # 5. Record the fill so the FSM stops issuing exits for this leg.
-        from scripts.auto_record_manual_exit import auto_record_manual_exit
+        # 4. Sequential square-off: higher-P&L leg first; second leg only after the first is confirmed filled.
+        expiry_iso = _expiry_iso(result["expiry"])
+        exit_reason = PROFIT_EXIT_REASON_OPENING if window_label == "opening_0915_0935" else PROFIT_EXIT_REASON
+        fills = []
+        for step in plan["sequence"]:
+            qty_now = _fresh_open_qty(view, step["instrument_token"])
+            if qty_now <= 0:
+                logger.info("[CYCLE-PL][%s] Leg %s already flat at broker; skipping.", track.upper(), step["leg"])
+                fills.append({"leg": step["leg"], "skipped": "not active at broker"})
+                continue
+            logger.info("[CYCLE-PL][%s] Submitting MKT SELL for %s (%s) qty=%d.", track.upper(), step["leg"], step["symbol"], qty_now)
+            resp = _place_market_sell(view, step, qty_now)
+            if not resp.get("success"):
+                logger.error("[CYCLE-PL][%s] MKT SELL rejected for %s: %s", track.upper(), step["leg"], resp)
+                fills.append({"leg": step["leg"], "error": "order rejected", "response": resp})
+                break
+            fill = _wait_for_fill(view, resp.get("order_id"))
+            fill.update({"leg": step["leg"], "order_id": resp.get("order_id"), "qty_requested": qty_now})
+            fills.append(fill)
+            if fill["state"] != "filled" or fill["filled_qty"] != qty_now:
+                logger.warning("[CYCLE-PL][%s] MKT SELL for %s not confirmed filled: %s", track.upper(), step["leg"], fill)
+                break  # do not start the second leg until the first is confirmed
+            logger.info("[CYCLE-PL][%s] Filled %s qty=%d @ %.2f (order_id=%s).", track.upper(), step["leg"], fill["filled_qty"], fill["avg_price"], resp.get("order_id"))
 
-        try:
-            fill["db_record"] = auto_record_manual_exit(
-                track=TRACK_AUTO_STRATEGY[track], broker=broker_name, strike=int(step["strike"]),
-                option_type=step["opt_type"], expiry_iso=expiry_iso, sell_price=fill["avg_price"],
-                sell_ts=int(now.timestamp()), sell_qty=fill["filled_qty"], dry_run=False,
-                exit_reason_override=PROFIT_EXIT_REASON, status_override="PROFIT_TARGET_CLOSED",
-            )
-        except Exception as exc:  # the SELL already filled: report it, do not hide it
-            fill["db_record_error"] = f"{type(exc).__name__}: {exc}"
-            break
-    out["action"] = "square_off_executed"
-    out["fills"] = fills
-    return out
+            # 5. Record the fill so the FSM stops issuing exits for this leg.
+            from scripts.auto_record_manual_exit import auto_record_manual_exit
+
+            try:
+                fill["db_record"] = auto_record_manual_exit(
+                    track=TRACK_AUTO_STRATEGY[track], broker=broker_name, strike=int(step["strike"]),
+                    option_type=step["opt_type"], expiry_iso=expiry_iso, sell_price=fill["avg_price"],
+                    sell_ts=int(now.timestamp()), sell_qty=fill["filled_qty"], dry_run=False,
+                    exit_reason_override=exit_reason, status_override="PROFIT_TARGET_CLOSED",
+                )
+            except Exception as exc:  # the SELL already filled: report it, do not hide it
+                logger.error("[CYCLE-PL][%s] Failed recording fill for %s: %s", track.upper(), step["leg"], exc)
+                fill["db_record_error"] = f"{type(exc).__name__}: {exc}"
+                break
+        out["action"] = "square_off_executed"
+        out["fills"] = fills
+        return out
 
 
 def _run_once(args) -> int:
@@ -721,17 +904,23 @@ def _run_once(args) -> int:
     try:
         result = evaluate_cycle(track, broker_name=args.broker, cycle_id=args.cycle_id)
     except InsufficientData as exc:
+        logger.warning("[CYCLE-PL][%s] Insufficient data: %s", track.upper(), exc)
         if as_json:
             print(json.dumps({"status": "insufficient_data", "track": track, "message": str(exc)}, indent=2))
         else:
             print(f"INSUFFICIENT DATA ({track}): {exc}")
         return 2
     except Exception as exc:  # broker/network/config errors
+        logger.error("[CYCLE-PL][%s] Error: %s: %s", track.upper(), type(exc).__name__, exc)
         if as_json:
             print(json.dumps({"status": "error", "track": track, "message": str(exc)}, indent=2))
         else:
             print(f"ERROR ({track}): {type(exc).__name__}: {exc}")
         return 1
+    logger.info(
+        "[CYCLE-PL][%s] Evaluated cycle=%s broker=%s total_pl=%.2f INR (%.2f%%)",
+        track.upper(), result["cycle_id"], result["broker"], result["total_pl"], result["total_pl_pct"],
+    )
     if as_json:
         print(json.dumps(result, indent=2, default=str))
     else:
@@ -762,9 +951,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             res = run_profit_exit(track, threshold_pct=args.threshold, execute=args.execute,
                                   broker_name=args.broker, cycle_id=args.cycle_id)
         except InsufficientData as exc:
+            logger.warning("[CYCLE-PL][%s] Insufficient data: %s", track.upper(), exc)
             print(json.dumps({"status": "insufficient_data", "track": track, "message": str(exc)}, indent=2))
             return 2
         except Exception as exc:
+            logger.error("[CYCLE-PL][%s] Unhandled error: %s: %s", track.upper(), type(exc).__name__, exc)
             print(json.dumps({"status": "error", "track": track, "message": f"{type(exc).__name__}: {exc}"}, indent=2))
             return 1
         print(json.dumps(res, indent=2, default=str))

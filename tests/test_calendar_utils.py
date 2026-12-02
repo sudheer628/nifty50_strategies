@@ -167,6 +167,19 @@ class TestCalendarUtils(unittest.TestCase):
         self.assertEqual(result.get("call_strike"), 25000)
         self.assertEqual(result.get("status"), "ongoing")
 
+    def test_opening_volatility_window_ist_boundaries(self):
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from common.calendar_utils import is_opening_volatility_window_ist
+
+        # 2026-12-02 is Wednesday; IST = UTC + 5:30
+        with patch("common.calendar_utils.check_nse_holiday", return_value=False):
+            self.assertFalse(is_opening_volatility_window_ist(datetime(2026, 12, 2, 3, 44, 59, tzinfo=timezone.utc)))  # 09:14:59 IST
+            self.assertTrue(is_opening_volatility_window_ist(datetime(2026, 12, 2, 3, 45, 0, tzinfo=timezone.utc)))    # 09:15:00 IST
+            self.assertTrue(is_opening_volatility_window_ist(datetime(2026, 12, 2, 4, 5, 59, tzinfo=timezone.utc)))    # 09:35:59 IST
+            self.assertFalse(is_opening_volatility_window_ist(datetime(2026, 12, 2, 4, 6, 0, tzinfo=timezone.utc)))    # 09:36:00 IST
+            self.assertFalse(is_opening_volatility_window_ist(datetime(2026, 12, 5, 3, 50, 0, tzinfo=timezone.utc)))   # Saturday 09:20 IST
+
 
 if __name__ == "__main__":
     unittest.main()

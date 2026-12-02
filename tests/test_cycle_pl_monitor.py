@@ -658,3 +658,86 @@ def test_manual_tuesday_cycle_earlier_day_close_uses_snapshot_qty_and_exit_price
     assert plan["action"] == "square_off"
     assert [s["leg"] for s in plan["sequence"]] == ["PUT"]
 
+
+def test_opening_window_dual_leg_requires_strictly_above_30_pct(monkeypatch):
+    monkeypatch.setattr("common.calendar_utils.check_nse_holiday", lambda d: False)
+    opening_now = _dt(2026, 12, 2, 9, 20, tzinfo=m.IST)
+    both_open = {
+        "CALL": {"leg": "CALL", "symbol": "C", "strike": 26000, "opt_type": "CE",
+                 "open_qty": 65, "ltp": 130.0, "buy_price": 100.0, "open_pl_pct": 30.0, "leg_pl": 1950.0, "instrument_token": CE_TOK},
+        "PUT": {"leg": "PUT", "symbol": "P", "strike": 25900, "opt_type": "PE",
+                "open_qty": 65, "ltp": 130.0, "buy_price": 100.0, "open_pl_pct": 30.0, "leg_pl": 1950.0, "instrument_token": PE_TOK},
+    }
+    # At exactly 30.0%, dual-leg opening rule ("more than 30%") must hold.
+    p_eq = m.plan_profit_exit({"legs": both_open, "total_pl_pct": 30.0}, 20.0, now=opening_now)
+    assert p_eq["action"] == "none"
+    assert p_eq["window"] == "opening_0915_0935"
+    assert p_eq["threshold_pct"] == 30.0
+
+    # At 30.1%, dual-leg opening rule sells both legs.
+    p_gt = m.plan_profit_exit({"legs": both_open, "total_pl_pct": 30.1}, 20.0, now=opening_now)
+    assert p_gt["action"] == "square_off"
+    assert [s["leg"] for s in p_gt["sequence"]] == ["CALL", "PUT"]
+
+
+def test_opening_window_single_leg_requires_50_pct_on_open_leg(monkeypatch):
+    monkeypatch.setattr("common.calendar_utils.check_nse_holiday", lambda d: False)
+    opening_now = _dt(2026, 12, 2, 9, 22, tzinfo=m.IST)
+    after_opening = _dt(2026, 12, 2, 9, 36, tzinfo=m.IST)
+
+    # Overnight CE closed at a loss; PE is only active leg at +45% (combined +18%) -> hold at 09:22
+    one_open_45 = {
+        "CALL": {"leg": "CALL", "symbol": "C", "strike": 25900, "opt_type": "CE",
+                 "open_qty": 0, "ltp": None, "buy_price": 250.0, "open_pl_pct": None, "leg_pl": -3250.0, "instrument_token": CE_TOK},
+        "PUT": {"leg": "PUT", "symbol": "P", "strike": 26000, "opt_type": "PE",
+                "open_qty": 65, "ltp": 377.0, "buy_price": 260.0, "open_pl_pct": 45.0, "leg_pl": 7605.0, "instrument_token": PE_TOK},
+    }
+    p_hold = m.plan_profit_exit({"legs": one_open_45, "total_pl_pct": 25.0}, 20.0, now=opening_now)
+    assert p_hold["action"] == "none"
+    assert p_hold["open_legs"] == 1
+    assert p_hold["threshold_pct"] == 50.0
+    assert p_hold["metric_pct"] == 45.0
+
+    # Active PE reaches +50% (even though combined cycle P&L is 22% < 50%) -> sell PE at 09:22!
+    one_open_50 = {
+        "CALL": dict(one_open_45["CALL"]),
+        "PUT": {"leg": "PUT", "symbol": "P", "strike": 26000, "opt_type": "PE",
+                "open_qty": 65, "ltp": 390.0, "buy_price": 260.0, "open_pl_pct": 50.0, "leg_pl": 8450.0, "instrument_token": PE_TOK},
+    }
+    p_sell = m.plan_profit_exit({"legs": one_open_50, "total_pl_pct": 22.0}, 20.0, now=opening_now)
+    assert p_sell["action"] == "square_off"
+    assert [s["leg"] for s in p_sell["sequence"]] == ["PUT"]
+    assert p_sell["threshold_pct"] == 50.0
+
+    # Same 25% combined / 45% single leg at 09:36 IST uses regular 20% rule -> square_off
+    p_reg = m.plan_profit_exit({"legs": one_open_45, "total_pl_pct": 25.0}, 20.0, now=after_opening)
+    assert p_reg["action"] == "square_off"
+    assert p_reg["window"] == "regular"
+    assert p_reg["threshold_pct"] == 20.0
+
+
+def test_main_profit_exit_emits_timestamped_logs_and_valid_json(tmp_path, monkeypatch, capsys):
+    import io
+
+    _setup(
+        tmp_path,
+        monkeypatch,
+        positions=_both_active_positions(),
+        orders=_buy_orders(),
+        ltps={CE_TOK: 240.0, PE_TOK: 245.0},
+        fill_price={CE_TOK: 240.0, PE_TOK: 245.0},
+    )
+    monkeypatch.setattr("common.calendar_utils.check_nse_holiday", lambda d: False)
+    log_buf = io.StringIO()
+    if m.logger.handlers:
+        monkeypatch.setattr(m.logger.handlers[0], "stream", log_buf)
+
+    rc = m.main(["--thursday", "--profit-exit"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    parsed = json.loads(captured.out)
+    assert parsed["track"] == "thursday"
+    logged = log_buf.getvalue()
+    assert "[CYCLE-PL][THURSDAY]" in logged
+    assert logged[:4].isdigit() and " - nifty50_strategies - INFO - " in logged
+
