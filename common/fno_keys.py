@@ -8,9 +8,11 @@ Defines unified key formats shared across:
 4. Sentinel Hermes / Inference Runner
 """
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 import re
 from typing import Any, Dict, Optional, Tuple, Union
+
+_IST = timezone(timedelta(hours=5, minutes=30))
 
 
 def normalize_cycle(cycle: str) -> str:
@@ -75,6 +77,18 @@ def normalize_expiry(
             return datetime.strptime(exp_str, "%d%b%Y").strftime("%Y-%m-%d")
         except ValueError:
             pass
+
+    # 4b. Kotak positions expDt format: '08 DEC, 2026' / '08 DEC 2026' / '08-DEC-2026'
+    for fmt in ("%d %b, %Y", "%d %b %Y", "%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(exp_str, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+
+    # 4c. Kotak epoch seconds (10 digits) or milliseconds (13 digits) in IST
+    if re.match(r"^\d{10}$", exp_str) or re.match(r"^\d{13}$", exp_str):
+        epoch = int(exp_str) / 1000 if len(exp_str) == 13 else int(exp_str)
+        return datetime.fromtimestamp(epoch, _IST).strftime("%Y-%m-%d")
 
     # 5. Legacy format without year: '4AUG' or '04AUG' (Day + Month)
     m_legacy = re.match(r"^(\d{1,2})([A-Z]{3})$", exp_str)

@@ -135,7 +135,7 @@ nifty50_strategies/
 | `common/entry_gate.py` | Smart Entry Gate: checks trend, ATR, and momentum filters at cycle open to gate entry; writes counterfactual shadow records on deferral |
 | `common/fno_keys.py` | Canonical Redis key builder (`fno:{broker}:enabled:{cycle}:{expiry_iso}:{strike}:{option_type}`), multi-format expiry normalization (ISO, Upstox format, Angel One format, compact format, yearless `4AUG`), and key parser |
 | `common/fsm_strategy.py` | Decoupled Finite State Machine trade manager: tracks trailing stop ladders by days-to-expiry (25% buffer for >5 DTE, 18% for 1.5–5 DTE), harvest rules (+50% leg profit), and capital salvage stop rules |
-| `common/kotak_neo_adapter.py` | Dedicated Kotak Neo OpenAPI adapter for session authentication, fund verification, paired order execution, and position polling |
+| `common/kotak_neo_adapter.py` | Dedicated Kotak Neo OpenAPI adapter for session authentication, fund verification, paired/exit execution (uses `SL` with configurable limit buffer instead of `SL-M` on NSE options), and `expDt`/epoch-safe position & order-book normalization |
 | `common/profit_monitor.py` | Peak-profit alert engine & future broker execution seam; parameterized with `snapshot_filepath` and `track_label` for track-isolated high-water marks |
 | `common/storage.py` | SQLite persistence layer: `init_db()`, `build_thursday_db_path()`, auto-migrations for integer timestamps and FSM columns, trade updating, and active/archive JSON snapshot management (`filepath` parameterized) |
 | `common/unified_strategy_store.py` | Centralized MongoDB Atlas and Redis store; publishes exit order authorization to Redis (`publish_exit_authorization_to_redis()`) with strict Alpha-only exit gating (`cat == "alpha_fsm"`), 7-day TTL, and fast gate keys (`ORDERS_LIVE_TUE`, `ORDERS_LIVE_THU`) |
@@ -966,6 +966,7 @@ All runtime execution gates, sizing, and order mode switches are controlled **ex
 | `OPENING_DUAL_LEG_MIN_PCT` | `cycle_pl_monitor.py` | Opening-window (`09:15–09:35 IST` default) strict `>` combined `%` target when 2 legs are active | `30.0` |
 | `OPENING_SINGLE_LEG_MIN_PCT` | `cycle_pl_monitor.py` | Opening-window (`09:15–09:35 IST` default) `>=` active-leg `%` target when 1 leg is active | `50.0` |
 | `OPENING_WINDOW_END_IST` | `calendar_utils.py` & `cycle_pl_monitor.py` | Inclusive IST end minute (`HH:MM`) for opening volatility rules & exit-manager deferral | `09:35` |
+| `KOTAK_STOP_LIMIT_BUFFER_PCT` | `kotak_neo_adapter.py` | Buffer `%` below trigger (`limit = trigger * (1 - pct/100)`) when placing/modifying Kotak `SL` option stops | `2.0` |
 
 #### Operational Quick Reference (redis-cli):
 

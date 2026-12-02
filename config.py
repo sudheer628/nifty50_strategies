@@ -145,6 +145,8 @@ PROFIT_TARGET_EXIT_PCT = float(os.getenv("PROFIT_TARGET_EXIT_PCT", os.getenv("PE
 OPENING_DUAL_LEG_MIN_PCT = float(os.getenv("OPENING_DUAL_LEG_MIN_PCT", "30.0"))
 OPENING_SINGLE_LEG_MIN_PCT = float(os.getenv("OPENING_SINGLE_LEG_MIN_PCT", "50.0"))
 OPENING_WINDOW_END_IST = os.getenv("OPENING_WINDOW_END_IST", "09:35").strip() or "09:35"
+# Kotak options disallow SL-M at RMS, so trailing stops use SL with limit = trigger * (1 - buffer%).
+KOTAK_STOP_LIMIT_BUFFER_PCT = float(os.getenv("KOTAK_STOP_LIMIT_BUFFER_PCT", "2.0"))
 PEAK_ALERT_HYSTERESIS_PCT = float(os.getenv("PEAK_ALERT_HYSTERESIS_PCT", "5.0"))
 PEAK_ALERT_HYSTERESIS_PTS = float(os.getenv("PEAK_ALERT_HYSTERESIS_PTS", "10.0"))
 PEAK_ALERT_ENABLED = os.getenv("PEAK_ALERT_ENABLED", "true").lower() in ("true", "1", "yes")
@@ -245,6 +247,7 @@ REDIS_CONFIG_KEYS = (
     "PROFIT_TARGET_EXIT_PCT",
     "OPENING_DUAL_LEG_MIN_PCT", "OPENING_SINGLE_LEG_MIN_PCT",
     "OPENING_WINDOW_END_IST",
+    "KOTAK_STOP_LIMIT_BUFFER_PCT",
 )
 _TRUE_VALUES = ("true", "1", "yes", "on")
 _FALSE_VALUES = ("false", "0", "no", "off")

@@ -323,8 +323,8 @@ class TestKotakNeoOrderMutations:
         assert result["success"] is True
         assert result["order_id"] == "241106999901"
         assert result["request"]["tp"] == "120.05"
-        assert result["request"]["pr"] == "0"
-        assert result["request"]["pt"] == "SL-M"
+        assert result["request"]["pr"] == "117.60"  # 2% SL limit buffer below 120.05 trigger, rounded down to 0.05
+        assert result["request"]["pt"] == "SL"
         assert result["request"]["tt"] == "S"
         assert result["request"]["es"] == "nse_fo"
         assert result["request"]["dq"] == "0"
@@ -392,8 +392,8 @@ class TestKotakNeoOrderMutations:
         assert result["order_id"] == "241106999901"
         assert result["request"]["no"] == "241106999901"
         assert result["request"]["tp"] == "135.50"
-        assert result["request"]["pr"] == "0"
-        assert result["request"]["pt"] == "SL-M"
+        assert result["request"]["pr"] == "132.75"  # 2% SL limit buffer below 135.50 trigger, rounded down to 0.05
+        assert result["request"]["pt"] == "SL"
         assert result["request"]["qt"] == "65"
 
     @patch("requests.post")
@@ -645,3 +645,101 @@ class TestKotakNeoInstrumentMasterAndPayload:
         orders = adapter.fetch_order_book("valid_token")
         assert len(orders) == 1
         assert orders[0]["average_price"] == 142.50
+
+
+class TestKotakLiveExitHardening:
+    """Regression tests aligned with scalper-pro live Kotak fixes."""
+
+    def test_expiry_parses_kotak_comma_and_epoch_formats(self):
+        from datetime import date
+        from common.fno_keys import normalize_expiry
+        from common.kotak_neo_adapter import parse_expiry_to_date
+
+        for raw in ("08 Dec, 2026", "08 Dec 2026", "1796688000", "1796688000000"):
+            assert parse_expiry_to_date(raw) == date(2026, 12, 8)
+            assert normalize_expiry(raw) == "2026-12-08"
+
+    @patch("requests.get")
+    def test_fetch_positions_normalizes_live_kotak_expdt_row(self, mock_get, adapter):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "stat": "ok",
+            "stCode": 200,
+            "data": [{
+                "exSeg": "nse_fo", "prod": "NRML", "tok": "42751",
+                "trdSym": "NIFTY26D0825700PE", "optTp": "PE", "stkPrc": "25700.00",
+                "cfBuyQty": "0", "cfSellQty": "0", "flBuyQty": "65", "flSellQty": "0",
+                "buyAmt": "14153.75", "expDt": "08 Dec, 2026", "exp": "1796688000",
+            }],
+        }
+        mock_get.return_value = mock_resp
+
+        long_pos, short_pos = parse_positions(adapter.fetch_positions("valid_token"))
+        assert len(long_pos) == 1
+        assert short_pos == []
+        p = long_pos[0]
+        assert p["instrument_token"] == "42751"
+        assert p["tradingsymbol"] == "NIFTY26D0825700PE"
+        assert p["quantity"] == 65.0
+        assert p["expiry"] == "2026-12-08"
+        assert p["option_type"] == "PE"
+        assert p["strike"] == 25700.0
+
+    @patch("requests.post")
+    def test_exit_uses_master_cache_fallback_and_blocks_missing_symbol(self, mock_post, adapter):
+        from common import kotak_neo_adapter as mod
+
+        res_no_sym = adapter.place_exit_order_market("valid_token", {"instrument_token": "42751"}, 65)
+        assert res_no_sym["success"] is False
+        mock_post.assert_not_called()
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"stat": "Ok", "stCode": 200, "result": {"nOrdNo": "555"}}
+        mock_post.return_value = mock_resp
+
+        saved = dict(mod._KOTAK_MASTER_MEM)
+        mod._KOTAK_MASTER_MEM["NIFTY26D0825700PE"] = "42751"
+        try:
+            res_ok = adapter.place_exit_order_market("valid_token", {"symbol": "NIFTY26D0825700PE"}, 65)
+            assert res_ok["success"] is True
+            assert res_ok["order_id"] == "555"
+        finally:
+            mod._KOTAK_MASTER_MEM.clear()
+            mod._KOTAK_MASTER_MEM.update(saved)
+
+    @patch("requests.post")
+    def test_sl_buffer_override_from_redis_and_invalid_trigger_rejected(self, mock_post, adapter, monkeypatch):
+        import config
+        from tests.test_shared_contract_isolation import FakeRedis
+
+        res_zero = adapter.place_exit_order_slm(
+            "valid_token", {"tradingsymbol": "NIFTY26D0825700PE", "instrument_token": "42751"}, 65, 0.0
+        )
+        assert res_zero["success"] is False
+        mock_post.assert_not_called()
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"stat": "Ok", "stCode": 200, "result": {"nOrdNo": "777"}}
+        mock_post.return_value = mock_resp
+
+        saved = dict(config._config_redis_state)
+        saved["failed_clients"] = set(config._config_redis_state["failed_clients"])
+        config._config_redis_state.update({
+            "client": FakeRedis({"KOTAK_STOP_LIMIT_BUFFER_PCT": "5.0"}),
+            "unavailable": False,
+            "failed_clients": set(),
+        })
+        try:
+            res = adapter.place_exit_order_slm(
+                "valid_token", {"tradingsymbol": "NIFTY26D0825700PE", "instrument_token": "42751"}, 65, 200.0
+            )
+            assert res["success"] is True
+            assert res["request"]["pt"] == "SL"
+            assert res["request"]["tp"] == "200.00"
+            assert res["request"]["pr"] == "190.00"  # 200 * (1 - 5%) = 190.00
+        finally:
+            config._config_redis_state.clear()
+            config._config_redis_state.update(saved)

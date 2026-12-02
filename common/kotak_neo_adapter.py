@@ -16,11 +16,12 @@ import csv
 import io
 import json
 import logging
+import math
 import os
 import re
 import tempfile
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import requests
@@ -40,6 +41,8 @@ logger = logging.getLogger("kotak_neo_adapter")
 DEFAULT_KOTAK_BASE_URL = "https://gw-napi.kotaksecurities.com"
 DEFAULT_KOTAK_REDIS_KEY = "kotak_access_token"
 NEO_FIN_KEY = "neotradeapi"
+DEFAULT_KOTAK_STOP_LIMIT_BUFFER_PCT = 2.0
+_IST = timezone(timedelta(hours=5, minutes=30))
 
 
 def _first_positive_float(row: Dict[str, Any], keys: Tuple[str, ...]) -> float:
@@ -96,12 +99,16 @@ def parse_expiry_to_date(expiry_val: Any) -> Optional[date]:
             return datetime.strptime(raw, "%d%b%Y").date()
         except ValueError:
             pass
-    # DD-Mon-YYYY or other common formats
-    for fmt in ("%d-%b-%Y", "%d %b %Y", "%d/%m/%Y", "%d-%m-%Y", "%d%b%y"):
+    # DD-Mon-YYYY or Kotak expDt ("08 Dec, 2026") and other common formats
+    for fmt in ("%d-%b-%Y", "%d %b %Y", "%d %b, %Y", "%d/%m/%Y", "%d-%m-%Y", "%d%b%y"):
         try:
             return datetime.strptime(raw, fmt).date()
         except ValueError:
             pass
+    # Kotak epoch fields (`exp`, `expDtSsb`) are seconds (10 digits) or ms (13 digits) in IST
+    if re.match(r"^\d{10}$", raw) or re.match(r"^\d{13}$", raw):
+        epoch = int(raw) / 1000 if len(raw) == 13 else int(raw)
+        return datetime.fromtimestamp(epoch, _IST).date()
     return None
 
 
@@ -552,6 +559,8 @@ class KotakNeoAdapter(BrokerAdapter):
             norm_p = dict(pos)
             tok = str(pos.get("tok") or pos.get("instrument_token") or pos.get("symboltoken") or "").strip()
             sym = str(pos.get("trdSym") or pos.get("tradingsymbol") or pos.get("trading_symbol") or "").strip().upper()
+            if not tok and sym and sym in _KOTAK_MASTER_MEM:
+                tok = _KOTAK_MASTER_MEM[sym]
             prod = str(pos.get("prod") or pos.get("pc") or pos.get("product") or "NRML").strip().upper()
 
             # Derive net quantity: carry-forward (cf*) + day-flow (fl*) buy/sell quantities.
@@ -588,6 +597,15 @@ class KotakNeoAdapter(BrokerAdapter):
             norm_p["buy_price"] = buy_avg
             norm_p["average_price"] = buy_avg
             norm_p["exchange"] = "NSE_FO" if ex_seg in ("NSE_FO", "NFO") else ex_seg
+            if not norm_p.get("expiry"):
+                exp_val = pos.get("expDt") or pos.get("expiry") or pos.get("expiryDate") or pos.get("exp")
+                exp_date = parse_expiry_to_date(exp_val)
+                if exp_date is not None:
+                    norm_p["expiry"] = exp_date.isoformat()
+            if not norm_p.get("option_type") and (pos.get("optTp") or pos.get("optnTp")):
+                norm_p["option_type"] = str(pos.get("optTp") or pos.get("optnTp")).strip().upper()
+            if not norm_p.get("strike") and pos.get("stkPrc") not in (None, ""):
+                norm_p["strike"] = _to_float(pos.get("stkPrc"))
 
             normalized_positions.append(norm_p)
 
@@ -870,6 +888,38 @@ class KotakNeoAdapter(BrokerAdapter):
 
         return None
 
+    def _stop_limit_price(self, trigger_price: float) -> float:
+        """Compute marketable SL limit price below trigger, rounded down to 0.05 tick."""
+        from config import get_config_float
+
+        buf_pct = min(
+            get_config_float("KOTAK_STOP_LIMIT_BUFFER_PCT", DEFAULT_KOTAK_STOP_LIMIT_BUFFER_PCT, min_value=0.0),
+            50.0,
+        )
+        raw = float(trigger_price) * (1.0 - buf_pct / 100.0)
+        limit = math.floor(raw / 0.05 + 1e-9) * 0.05
+        return round(max(0.05, min(limit, float(trigger_price))), 2)
+
+    @staticmethod
+    def _resolve_exit_target(position: Dict[str, Any]) -> Tuple[str, str]:
+        """Extract (trading_symbol, instrument_key) for exit order placement, using master cache fallback."""
+        sym = str(
+            position.get("tradingsymbol")
+            or position.get("trading_symbol")
+            or position.get("trdSym")
+            or position.get("symbol")
+            or ""
+        ).strip()
+        instrument_key = str(
+            position.get("instrument_token")
+            or position.get("symboltoken")
+            or position.get("tok")
+            or ""
+        ).strip()
+        if not instrument_key and sym and sym.upper() in _KOTAK_MASTER_MEM:
+            instrument_key = _KOTAK_MASTER_MEM[sym.upper()]
+        return sym, instrument_key
+
     def place_exit_order_slm(
         self,
         token: str,
@@ -879,22 +929,27 @@ class KotakNeoAdapter(BrokerAdapter):
         product: Optional[str] = None,
         tag: str = "AUTO-EXIT",
     ) -> Dict[str, Any]:
-        """Place a protective SL-M SELL order via Kotak Neo API (matches Upstox SL-M behavior)."""
+        """
+        Place a protective stop-loss SELL order via Kotak Neo API.
+
+        Kotak Neo RMS blocks SL-M on NSE options, so protective stops are submitted
+        as Stop-Loss Limit (`pt="SL"`) with a configurable buffer below trigger.
+        """
         trigger_price = round_to_tick(trigger_price)
-        sym = (
-            position.get("tradingsymbol")
-            or position.get("trading_symbol")
-            or position.get("trdSym")
-        )
+        if trigger_price <= 0:
+            return {"action": "place", "success": False, "order_id": None,
+                    "error": f"Kotak SL blocked: trigger_price must be positive ({trigger_price})"}
+        limit_price = self._stop_limit_price(trigger_price)
+        sym, instrument_key = self._resolve_exit_target(position)
         prod = product or self.get_exit_product(position) or "NRML"
 
-        instrument_key = str(position.get("instrument_token") or position.get("symboltoken") or position.get("tok") or "")
-        if token != MOCK_TOKEN and not instrument_key:
+        if token != MOCK_TOKEN and (not sym or not instrument_key):
             return {"action": "place", "success": False, "order_id": None,
-                    "error": f"Kotak SL-M blocked: no instrument key for {sym}"}
+                    "error": f"Kotak SL blocked: missing symbol/instrument key (sym={sym!r}, key={instrument_key!r})"}
         payload = build_jdata_payload(
-            transaction_type="S", instrument_key=instrument_key, trading_symbol=str(sym),
-            quantity=target_qty, product=prod, price_type="SL-M", trigger_price=trigger_price,
+            transaction_type="S", instrument_key=instrument_key, trading_symbol=sym,
+            quantity=target_qty, product=prod, price_type="SL",
+            price=limit_price, trigger_price=trigger_price,
         )
 
         if token == MOCK_TOKEN:
@@ -919,19 +974,14 @@ class KotakNeoAdapter(BrokerAdapter):
         tag: str = "AUTO-EXIT",
     ) -> Dict[str, Any]:
         """Place an immediate MARKET sell order via Kotak Neo API."""
-        sym = (
-            position.get("tradingsymbol")
-            or position.get("trading_symbol")
-            or position.get("trdSym")
-        )
+        sym, instrument_key = self._resolve_exit_target(position)
         prod = product or self.get_exit_product(position) or "NRML"
 
-        instrument_key = str(position.get("instrument_token") or position.get("symboltoken") or position.get("tok") or "")
-        if token != MOCK_TOKEN and not instrument_key:
+        if token != MOCK_TOKEN and (not sym or not instrument_key):
             return {"action": "place_market", "success": False, "order_id": None,
-                    "error": f"Kotak market exit blocked: no instrument key for {sym}"}
+                    "error": f"Kotak market exit blocked: missing symbol/instrument key (sym={sym!r}, key={instrument_key!r})"}
         payload = build_jdata_payload(
-            transaction_type="S", instrument_key=instrument_key, trading_symbol=str(sym),
+            transaction_type="S", instrument_key=instrument_key, trading_symbol=sym,
             quantity=target_qty, product=prod, price_type="MKT",
         )
 
@@ -956,8 +1006,12 @@ class KotakNeoAdapter(BrokerAdapter):
         trigger_price: float,
         tag: str = "AUTO-EXIT",
     ) -> Dict[str, Any]:
-        """Modify an existing SL-M order trigger price and quantity."""
+        """Modify an existing protective Kotak SL stop order trigger, limit, and quantity."""
         trigger_price = round_to_tick(trigger_price)
+        if trigger_price <= 0:
+            return {"action": "modify", "success": False, "order_id": None,
+                    "error": f"Kotak SL modify blocked: trigger_price must be positive ({trigger_price})"}
+        limit_price = self._stop_limit_price(trigger_price)
         total_qty = order_filled_quantity(order) + target_qty
         oid = str(
             order.get("order_id")
@@ -969,8 +1023,8 @@ class KotakNeoAdapter(BrokerAdapter):
 
         payload = {
             "no": oid,
-            "pr": "0",
-            "pt": "SL-M",
+            "pr": f"{limit_price:.2f}",
+            "pt": "SL",
             "qt": str(int(total_qty)),
             "tp": f"{trigger_price:.2f}",
             "vd": "DAY",

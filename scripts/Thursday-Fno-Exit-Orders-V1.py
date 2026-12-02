@@ -2245,7 +2245,7 @@ def manage_thursday_exit_orders(
                     o for o in orders
                     if order_matches_position(o, pos)
                     and str(o.get("transaction_type") or o.get("transactiontype") or "").upper() == "SELL"
-                    and str(o.get("order_type") or o.get("ordertype") or "").upper() in ("MARKET", "STOPLOSS_MARKET")
+                    and str(o.get("order_type") or o.get("ordertype") or "").upper() in ("MARKET", "STOPLOSS_MARKET", "STOPLOSS_LIMIT")
                     and (
                         str(o.get("order_id") or o.get("orderid") or "") in managed_ids_set
                         or order_tag(o).upper() == tag.upper()
