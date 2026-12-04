@@ -675,9 +675,9 @@ class TestCollectorKotakRouting:
                     st.enter_context(patch("config.ACTIVE_SNAPSHOT_FILE", str(tmp_path / snap_name)))
                 for attr, val in extra_patches:
                     st.enter_context(patch.object(mod, attr, return_value=val))
-                if mod is wc:
-                    st.enter_context(patch.object(mod, "retry_pending_order_alerts"))
-                    st.enter_context(patch("scripts.auto_record_manual_exit.reconcile_broker_positions_with_snapshot"))
+                st.enter_context(patch.object(mod, "is_strategy_closing_day", return_value=False))
+                st.enter_context(patch.object(mod, "retry_pending_order_alerts"))
+                st.enter_context(patch("scripts.auto_record_manual_exit.reconcile_broker_positions_with_snapshot"))
                 st.enter_context(patch.object(mod, db_fn, return_value=str(tmp_path / db_name)))
                 st.enter_context(patch("common.unified_strategy_store.ACTIVE_STRATEGIES_JSON", str(tmp_path / f"{track}_active.json")))
                 st.enter_context(patch("common.unified_strategy_store.sync_active_cycles_to_mongodb"))
@@ -687,7 +687,16 @@ class TestCollectorKotakRouting:
                 st.enter_context(patch.object(mod, "load_active_snapshot", return_value=None))
                 st.enter_context(patch.object(mod, "get_nifty_spot", return_value={"ltp": 25909.0, "open": 25900.0, "close": 25880.0}))
                 st.enter_context(patch.object(mod, "get_nifty_option_chain", return_value={"call": {"ltp": 250.0}, "put": {"ltp": 260.0}}))
-                gate = MagicMock(should_enter=True, deferred=False)
+                gate = MagicMock(
+                    should_enter=True,
+                    deferred=False,
+                    status="ENTER",
+                    defer_reason="None",
+                    iv_slope=None,
+                    vwap_distance=None,
+                    adx_14=None,
+                    opening_range=None,
+                )
                 gate.to_dict.return_value = {"status": "ENTER"}
                 st.enter_context(patch.object(mod, "evaluate_entry_gate", return_value=gate))
                 mock_save = st.enter_context(patch.object(mod, "save_active_snapshot"))
