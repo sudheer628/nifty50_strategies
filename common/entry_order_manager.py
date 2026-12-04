@@ -1578,6 +1578,53 @@ def rollback_partial_entry(
 # Paired Market Entry Orchestrator
 # ---------------------------------------------------------------------------
 
+def resolve_live_buy_contracts(
+    broker: str,
+    expiry_angelone: str,
+    call_strike: int,
+    put_strike: int,
+) -> Tuple[str, dict, dict]:
+    """Acquire broker token and resolve CALL/PUT option contracts for live paired BUY."""
+    broker_norm = (broker or "").lower().strip()
+    b_token = get_broker_token(broker_norm)
+    if not b_token:
+        raise RuntimeError(f"Empty access token returned for broker '{broker_norm}'")
+
+    if broker_norm == "upstox":
+        call_key = resolve_upstox_option_key(expiry_angelone, call_strike, "CE")
+        put_key = resolve_upstox_option_key(expiry_angelone, put_strike, "PE")
+        if not call_key or not put_key:
+            raise RuntimeError(
+                f"Failed to resolve Upstox option keys for {expiry_angelone} {call_strike}CE/{put_strike}PE"
+            )
+        call_contract = {
+            "instrument_token": call_key,
+            "strike": call_strike,
+            "option_type": "CE",
+            "trading_symbol": f"NIFTY{expiry_angelone}{call_strike}CE",
+        }
+        put_contract = {
+            "instrument_token": put_key,
+            "strike": put_strike,
+            "option_type": "PE",
+            "trading_symbol": f"NIFTY{expiry_angelone}{put_strike}PE",
+        }
+    elif broker_norm in ("kotak", "kotakneo", "kotak_neo", "neo"):
+        from common.kotak_neo_adapter import resolve_kotak_option_contract
+        call_contract = resolve_kotak_option_contract(expiry_angelone, call_strike, "CE", token=b_token)
+        put_contract = resolve_kotak_option_contract(expiry_angelone, put_strike, "PE", token=b_token)
+    else:
+        from common.angelone_client import resolve_option_token
+        call_contract = resolve_option_token(expiry_angelone, call_strike, "CE")
+        put_contract = resolve_option_token(expiry_angelone, put_strike, "PE")
+
+    if not call_contract or not put_contract:
+        raise RuntimeError(
+            f"Resolved empty contract for {broker_norm} {expiry_angelone} {call_strike}CE/{put_strike}PE"
+        )
+    return b_token, call_contract, put_contract
+
+
 def execute_paired_market_buy(
     broker: str,
     call_contract: dict,

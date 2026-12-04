@@ -85,9 +85,11 @@ def normalize_expiry(
         except ValueError:
             pass
 
-    # 4c. Kotak epoch seconds (10 digits) or milliseconds (13 digits) in IST
-    if re.match(r"^\d{10}$", exp_str) or re.match(r"^\d{13}$", exp_str):
-        epoch = int(exp_str) / 1000 if len(exp_str) == 13 else int(exp_str)
+    # 4c. Kotak epoch seconds or milliseconds (int or float) in IST
+    if re.match(r"^\d{10,13}(\.\d+)?$", exp_str):
+        epoch = float(exp_str)
+        if epoch > 1e11:
+            epoch /= 1000
         return datetime.fromtimestamp(epoch, _IST).strftime("%Y-%m-%d")
 
     # 5. Legacy format without year: '4AUG' or '04AUG' (Day + Month)

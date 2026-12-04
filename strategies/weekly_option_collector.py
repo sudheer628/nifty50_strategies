@@ -549,60 +549,52 @@ def collect_once(force_static: bool = False, force_entry: bool = False, dry_run:
                 from common.entry_order_manager import (
                     check_duplicate_entry_guard,
                     execute_paired_market_buy,
-                    get_broker_token,
-                    NIFTY_LOT_SIZE,
+                    resolve_live_buy_contracts,
                 )
                 from config import get_entry_qty_for_track
-                qty = get_entry_qty_for_track("5day_strategy")
-                b_token = get_broker_token(track_broker)
-                if track_broker == "upstox":
-                    from common.entry_order_manager import resolve_upstox_option_key
-                    call_key = resolve_upstox_option_key(expiry_angelone, call_strike, "CE")
-                    put_key = resolve_upstox_option_key(expiry_angelone, put_strike, "PE")
-                    call_contract = {
-                        "instrument_token": call_key,
-                        "strike": call_strike,
-                        "option_type": "CE",
-                        "trading_symbol": f"NIFTY{expiry_angelone}{call_strike}CE",
-                    }
-                    put_contract = {
-                        "instrument_token": put_key,
-                        "strike": put_strike,
-                        "option_type": "PE",
-                        "trading_symbol": f"NIFTY{expiry_angelone}{put_strike}PE",
-                    }
-                elif track_broker == "kotak":
-                    from common.kotak_neo_adapter import resolve_kotak_option_contract
-                    call_contract = resolve_kotak_option_contract(expiry_angelone, call_strike, "CE", token=b_token)
-                    put_contract = resolve_kotak_option_contract(expiry_angelone, put_strike, "PE", token=b_token)
-                else:
-                    from common.angelone_client import resolve_option_token
-                    call_contract = resolve_option_token(expiry_angelone, call_strike, "CE")
-                    put_contract = resolve_option_token(expiry_angelone, put_strike, "PE")
+                qty = 0
+                try:
+                    qty = get_entry_qty_for_track("5day_strategy")
+                    b_token, call_contract, put_contract = resolve_live_buy_contracts(
+                        broker=track_broker,
+                        expiry_angelone=expiry_angelone,
+                        call_strike=call_strike,
+                        put_strike=put_strike,
+                    )
+                    is_dup, dup_reason = check_duplicate_entry_guard(
+                        broker=track_broker,
+                        token=b_token,
+                        tag="TUE-BUY",
+                        start_date_str=start_str,
+                        call_contract=call_contract,
+                        put_contract=put_contract,
+                        db_path=db_path,
+                    )
+                    if is_dup:
+                        logger.info("[Tuesday Track] %s. Aborting duplicate BUY entry.", dup_reason)
+                        return True
 
-                is_dup, dup_reason = check_duplicate_entry_guard(
-                    broker=track_broker,
-                    token=b_token,
-                    tag="TUE-BUY",
-                    start_date_str=start_str,
-                    call_contract=call_contract,
-                    put_contract=put_contract,
-                    db_path=db_path,
-                )
-                if is_dup:
-                    logger.info("[Tuesday Track] %s. Aborting duplicate BUY entry.", dup_reason)
-                    return True
-
-                buy_res = execute_paired_market_buy(
-                    broker=track_broker,
-                    call_contract=call_contract,
-                    put_contract=put_contract,
-                    quantity=qty,
-                    call_ltp=call_ltp,
-                    put_ltp=put_ltp,
-                    tag="TUE-BUY",
-                    snapshot_baseline=True,
-                )
+                    buy_res = execute_paired_market_buy(
+                        broker=track_broker,
+                        call_contract=call_contract,
+                        put_contract=put_contract,
+                        quantity=qty,
+                        call_ltp=call_ltp,
+                        put_ltp=put_ltp,
+                        tag="TUE-BUY",
+                        snapshot_baseline=True,
+                    )
+                except Exception as setup_exc:
+                    err_text = str(setup_exc)
+                    status_code = "AUTH_FAILED" if "access token" in err_text.lower() else "PREFLIGHT_FAILED"
+                    buy_res = {
+                        "success": False,
+                        "status": status_code,
+                        "broker": track_broker,
+                        "quantity": qty,
+                        "error": f"{type(setup_exc).__name__}: {err_text}",
+                        "message": f"Pre-entry setup failed: {err_text}",
+                    }
 
                 if not buy_res.get("success"):
                     entry_status = buy_res.get("status", "FAILED")

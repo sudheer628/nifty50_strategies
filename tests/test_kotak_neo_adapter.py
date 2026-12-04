@@ -655,9 +655,37 @@ class TestKotakLiveExitHardening:
         from common.fno_keys import normalize_expiry
         from common.kotak_neo_adapter import parse_expiry_to_date
 
-        for raw in ("08 Dec, 2026", "08 Dec 2026", "1796688000", "1796688000000"):
+        for raw in ("08 Dec, 2026", "08 Dec 2026", "1796688000", "1796688000.0", "1796688000000"):
             assert parse_expiry_to_date(raw) == date(2026, 12, 8)
             assert normalize_expiry(raw) == "2026-12-08"
+
+    def test_lookup_fno_token_ignores_stale_v2_cache_and_writes_v3(self, monkeypatch, tmp_path):
+        from datetime import datetime
+        from common import kotak_neo_adapter as mod
+
+        monkeypatch.setenv("CACHE_DIR", str(tmp_path))
+        monkeypatch.setattr(mod, "_KOTAK_MASTER_MEM", {})
+        monkeypatch.setattr(mod, "_KOTAK_MASTER_MEM_DATE", None)
+
+        today_ist = datetime.now(mod._IST).date()
+        cache_file = tmp_path / f"nifty50_kotak_fno_master_{today_ist:%Y%m%d}.json"
+        cache_file.write_text(
+            json.dumps({"cache_version": 2, "mapping": {"NIFTY26D0825700PE": "OLD_TOK"}}),
+            encoding="utf-8",
+        )
+
+        with patch.object(
+            mod.KotakNeoAdapter,
+            "fetch_fno_master",
+            return_value={"NIFTY26D0825700PE": "42751"},
+        ) as mock_fetch:
+            tok = mod.lookup_kotak_fno_token("NIFTY26D0825700PE", "live_token")
+
+        assert tok == "42751"
+        mock_fetch.assert_called_once()
+        written = json.loads(cache_file.read_text(encoding="utf-8"))
+        assert written["cache_version"] == 3
+        assert written["mapping"]["NIFTY26D0825700PE"] == "42751"
 
     @patch("requests.get")
     def test_fetch_positions_normalizes_live_kotak_expdt_row(self, mock_get, adapter):

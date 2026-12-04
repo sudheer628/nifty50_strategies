@@ -782,3 +782,54 @@ def test_opening_window_thresholds_and_cutoff_respect_redis_overrides(monkeypatc
         config._config_redis_state.clear()
         config._config_redis_state.update(saved)
 
+
+@pytest.mark.parametrize(
+    "scenario,expected_action",
+    [
+        ("cancel_unconfirmed", "SELL_SLM_CANCEL_FAILED"),
+        ("sell_rejected", "SELL_MARKET"),
+        ("sell_exception", "SELL_MARKET"),
+        ("fill_rejected", "SELL_MARKET_TERMINAL_REJECTED"),
+        ("fill_timeout", "SELL_MARKET"),
+    ],
+)
+def test_profit_exit_dispatches_discord_on_failure(tmp_path, monkeypatch, scenario, expected_action):
+    orders = _buy_orders() + ([dict(SL_M_OPEN)] if scenario == "cancel_unconfirmed" else [])
+    cancel_beh = {"OPEN1": "trigger_pending"} if scenario == "cancel_unconfirmed" else None
+    fill_beh = None
+    if scenario == "fill_rejected":
+        fill_beh = {CE_TOK: "rejected"}
+    elif scenario == "fill_timeout":
+        fill_beh = {CE_TOK: "open"}
+
+    fake, _ = _setup(
+        tmp_path,
+        monkeypatch,
+        _both_active_positions(),
+        orders,
+        {CE_TOK: 300.0, PE_TOK: 280.0},
+        {CE_TOK: 300.0, PE_TOK: 280.0},
+        fill_behaviour=fill_beh,
+        cancel_behaviour=cancel_beh,
+    )
+    if scenario == "sell_rejected":
+        monkeypatch.setattr(m, "_place_market_sell", lambda b, l, q: {"success": False, "error": "RMS margin block"})
+    elif scenario == "sell_exception":
+        def boom(*a, **k):
+            raise RuntimeError("Kotak socket timeout")
+        monkeypatch.setattr(m, "_place_market_sell", boom)
+
+    alerts = []
+    import common.entry_order_manager as eom
+    monkeypatch.setattr(eom, "dispatch_order_failure_discord", lambda **kw: alerts.append(kw) or True)
+
+    res = m.run_profit_exit("thursday", 20.0, execute=True, now=MARKET_TIME)
+    assert len(alerts) == 1
+    assert alerts[0]["action"] == expected_action
+    assert alerts[0]["track"] == "3day_strategy"
+    if scenario == "cancel_unconfirmed":
+        assert res["action"] == "aborted_open_orders_not_cancelled"
+    else:
+        assert res["action"] == "square_off_executed"
+
+

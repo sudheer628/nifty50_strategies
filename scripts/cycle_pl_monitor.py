@@ -734,6 +734,41 @@ def _market_holiday_flag() -> Optional[str]:
     return str(val).strip().lower() if val is not None else None
 
 
+def _notify_profit_exit_failure(
+    *,
+    broker: str,
+    action: str,
+    track: str,
+    symbol: str,
+    quantity: int,
+    error_reason: str,
+    details: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Dispatch Discord order-failure alert for profit-target square-off failures."""
+    redis_client = None
+    try:
+        from config import get_redis_client
+        redis_client = get_redis_client()
+    except Exception:
+        redis_client = None
+
+    try:
+        from common.entry_order_manager import dispatch_order_failure_discord
+        dispatch_order_failure_discord(
+            broker=broker,
+            action=action,
+            track=TRACK_AUTO_STRATEGY.get(track, track),
+            symbol=symbol,
+            quantity=quantity,
+            error_reason=error_reason,
+            details=details,
+            redis_client=redis_client,
+            cooldown_seconds=600,
+        )
+    except Exception as notify_exc:
+        logger.warning("[CYCLE-PL][%s] Failed to dispatch Discord alert: %s", track.upper(), notify_exc)
+
+
 def _cancel_and_confirm(view: "BrokerView", orders: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Cancel the cycle's open orders and wait until each one is confirmed cancelled."""
     from common.broker_adapters import OPEN_ORDER_STATUSES, TERMINAL_CANCELLED_STATUSES, normalize_order_status
@@ -841,6 +876,20 @@ def run_profit_exit(track: str, threshold_pct: Optional[float] = None, execute: 
             out["cancel"] = cancel
             if not cancel["confirmed"]:
                 logger.warning("[CYCLE-PL][%s] Open order cancellation not confirmed; aborting SELL.", track.upper())
+                cancel_act = (
+                    "SELL_SLM_CANCEL_FAILED"
+                    if any(v == "unconfirmed" for v in cancel["final"].values())
+                    else "IMMEDIATE_EXIT_BLOCKED"
+                )
+                _notify_profit_exit_failure(
+                    broker=broker_name,
+                    action=cancel_act,
+                    track=track,
+                    symbol=", ".join(sorted(symbols)) or result["cycle_id"],
+                    quantity=sum(int(_f(o.get("quantity"))) for o in open_orders),
+                    error_reason=f"Profit exit aborted before SELL: open order cancellation not confirmed ({cancel['final']})",
+                    details=cancel,
+                )
                 out["action"] = "aborted_open_orders_not_cancelled"
                 return out
 
@@ -855,16 +904,54 @@ def run_profit_exit(track: str, threshold_pct: Optional[float] = None, execute: 
                 fills.append({"leg": step["leg"], "skipped": "not active at broker"})
                 continue
             logger.info("[CYCLE-PL][%s] Submitting MKT SELL for %s (%s) qty=%d.", track.upper(), step["leg"], step["symbol"], qty_now)
-            resp = _place_market_sell(view, step, qty_now)
+            try:
+                resp = _place_market_sell(view, step, qty_now)
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                logger.error("[CYCLE-PL][%s] MKT SELL raised exception for %s: %s", track.upper(), step["leg"], err_msg)
+                fills.append({"leg": step["leg"], "error": err_msg})
+                _notify_profit_exit_failure(
+                    broker=broker_name,
+                    action="SELL_MARKET",
+                    track=track,
+                    symbol=step["symbol"],
+                    quantity=qty_now,
+                    error_reason=err_msg,
+                )
+                break
             if not resp.get("success"):
                 logger.error("[CYCLE-PL][%s] MKT SELL rejected for %s: %s", track.upper(), step["leg"], resp)
                 fills.append({"leg": step["leg"], "error": "order rejected", "response": resp})
+                _notify_profit_exit_failure(
+                    broker=broker_name,
+                    action="SELL_MARKET",
+                    track=track,
+                    symbol=step["symbol"],
+                    quantity=qty_now,
+                    error_reason=str(resp.get("error") or resp.get("message") or resp),
+                    details=resp,
+                )
                 break
             fill = _wait_for_fill(view, resp.get("order_id"))
             fill.update({"leg": step["leg"], "order_id": resp.get("order_id"), "qty_requested": qty_now})
             fills.append(fill)
             if fill["state"] != "filled" or fill["filled_qty"] != qty_now:
                 logger.warning("[CYCLE-PL][%s] MKT SELL for %s not confirmed filled: %s", track.upper(), step["leg"], fill)
+                fill_act = (
+                    "SELL_MARKET_TERMINAL_REJECTED"
+                    if fill["state"] in ("rejected", "cancelled", "canceled", "expired")
+                    else "SELL_MARKET"
+                )
+                fill_details = {"broker_status": fill["state"], **fill} if fill_act == "SELL_MARKET_TERMINAL_REJECTED" else fill
+                _notify_profit_exit_failure(
+                    broker=broker_name,
+                    action=fill_act,
+                    track=track,
+                    symbol=step["symbol"],
+                    quantity=qty_now,
+                    error_reason=f"Profit exit SELL not filled: state={fill['state']}, filled={fill['filled_qty']}/{qty_now}",
+                    details=fill_details,
+                )
                 break  # do not start the second leg until the first is confirmed
             logger.info("[CYCLE-PL][%s] Filled %s qty=%d @ %.2f (order_id=%s).", track.upper(), step["leg"], fill["filled_qty"], fill["avg_price"], resp.get("order_id"))
 

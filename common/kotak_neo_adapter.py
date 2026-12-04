@@ -23,6 +23,7 @@ import tempfile
 import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union
+from urllib.parse import urlsplit
 
 import requests
 
@@ -43,6 +44,39 @@ DEFAULT_KOTAK_REDIS_KEY = "kotak_access_token"
 NEO_FIN_KEY = "neotradeapi"
 DEFAULT_KOTAK_STOP_LIMIT_BUFFER_PCT = 2.0
 _IST = timezone(timedelta(hours=5, minutes=30))
+FNO_MASTER_CACHE_VERSION = 3
+RAW_RESPONSE_LOG_LIMIT = 2000
+
+
+def _log_broker_response(
+    operation: str,
+    method: str,
+    url: str,
+    resp: Any,
+    request_data: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Log the raw HTTP response of a Kotak API call without exposing auth headers."""
+    path = urlsplit(url).path
+    try:
+        status = resp.status_code
+    except Exception:
+        status = "?"
+    try:
+        body = str(resp.text)
+    except Exception:
+        body = "<unreadable body>"
+    request_part = ""
+    if request_data is not None:
+        request_part = f" request={json.dumps(request_data, default=str)[:RAW_RESPONSE_LOG_LIMIT]}"
+    logger.info(
+        "Kotak %s: %s %s HTTP %s%s response=%s",
+        operation,
+        method,
+        path,
+        status,
+        request_part,
+        body[:RAW_RESPONSE_LOG_LIMIT],
+    )
 
 
 def _first_positive_float(row: Dict[str, Any], keys: Tuple[str, ...]) -> float:
@@ -105,9 +139,11 @@ def parse_expiry_to_date(expiry_val: Any) -> Optional[date]:
             return datetime.strptime(raw, fmt).date()
         except ValueError:
             pass
-    # Kotak epoch fields (`exp`, `expDtSsb`) are seconds (10 digits) or ms (13 digits) in IST
-    if re.match(r"^\d{10}$", raw) or re.match(r"^\d{13}$", raw):
-        epoch = int(raw) / 1000 if len(raw) == 13 else int(raw)
+    # Kotak epoch fields (`exp`, `expDtSsb`, `lExpiryDate`) are seconds or ms (int or float) in IST
+    if re.match(r"^\d{10,13}(\.\d+)?$", raw):
+        epoch = float(raw)
+        if epoch > 1e11:
+            epoch /= 1000
         return datetime.fromtimestamp(epoch, _IST).date()
     return None
 
@@ -184,6 +220,7 @@ def resolve_kotak_option_contract(
     )
     cache_key = (
         "MOCK" if is_mock else "LIVE",
+        underlying.upper(),
         str(expiry_str).upper(),
         int(strike),
         option_type.upper(),
@@ -227,6 +264,7 @@ KOTAK_MASTER_PATH = "/script-details/1.0/masterscrip/file-paths"
 _KOTAK_TOKEN_COLUMNS = ("pSymbol", "tok", "token", "instrument_token", "symboltoken")
 _KOTAK_SYMBOL_COLUMNS = ("pTrdSymbol", "trdSym", "tradingsymbol", "trading_symbol")
 _KOTAK_MASTER_MEM: Dict[str, str] = {}
+_KOTAK_MASTER_MEM_DATE: Optional[date] = None
 
 
 def _find_fno_csv_url(payload: Any) -> Optional[str]:
@@ -285,21 +323,35 @@ def _parse_master_csv(text: str) -> Dict[str, str]:
 def lookup_kotak_fno_token(trading_symbol: str, token: str) -> str:
     """
     Resolve the Kotak instrument key (tk) for an F&O trading symbol.
-    Source: masterscrip/file-paths -> fno CSV, cached per day in CACHE_DIR/temp.
+    Source: masterscrip/file-paths -> fno CSV, versioned per IST day in CACHE_DIR/temp.
     """
+    global _KOTAK_MASTER_MEM_DATE
+    today_ist = datetime.now(_IST).date()
+    if _KOTAK_MASTER_MEM_DATE is not None and _KOTAK_MASTER_MEM_DATE != today_ist:
+        _KOTAK_MASTER_MEM.clear()
+        _KOTAK_CONTRACT_CACHE.clear()
+
     sym = str(trading_symbol or "").strip().upper()
     if sym in _KOTAK_MASTER_MEM:
         return _KOTAK_MASTER_MEM[sym]
 
     adapter = KotakNeoAdapter()
     cache_dir = os.environ.get("CACHE_DIR") or tempfile.gettempdir()
-    cache_path = os.path.join(cache_dir, f"kotak_fno_master_{date.today():%Y%m%d}.json")
+    cache_path = os.path.join(cache_dir, f"nifty50_kotak_fno_master_{today_ist:%Y%m%d}.json")
 
     mapping: Optional[Dict[str, str]] = None
     if os.path.exists(cache_path):
         try:
             with open(cache_path, "r", encoding="utf-8") as f:
-                mapping = json.load(f)
+                cached = json.load(f)
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("cache_version") == FNO_MASTER_CACHE_VERSION
+                    and isinstance(cached.get("mapping"), dict)
+                ):
+                    mapping = cached["mapping"]
+                else:
+                    logger.info("Ignoring outdated Kotak F&O master cache %s", cache_path)
         except Exception as exc:
             logger.warning("Ignoring unreadable Kotak master cache %s: %s", cache_path, exc)
 
@@ -308,14 +360,22 @@ def lookup_kotak_fno_token(trading_symbol: str, token: str) -> str:
         try:
             tmp_path = cache_path + ".tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(mapping, f)
+                json.dump(
+                    {
+                        "cache_version": FNO_MASTER_CACHE_VERSION,
+                        "mapping": mapping,
+                        "cached_at": today_ist.isoformat(),
+                    },
+                    f,
+                )
             os.replace(tmp_path, cache_path)
         except Exception as exc:
             logger.warning("Could not cache Kotak F&O master: %s", exc)
 
     if sym not in mapping:
         raise RuntimeError(f"Kotak F&O master has no instrument key for {sym}")
-    _KOTAK_MASTER_MEM[sym] = mapping[sym]
+    _KOTAK_MASTER_MEM_DATE = today_ist
+    _KOTAK_MASTER_MEM.update(mapping)
     return mapping[sym]
 
 
@@ -482,6 +542,7 @@ class KotakNeoAdapter(BrokerAdapter):
         try:
             body = {"jData": json.dumps(payload)} if jdata else payload
             resp = requests.post(url, headers=self._headers(token), data=body, timeout=REQUEST_TIMEOUT)
+            _log_broker_response(action, "POST", url, resp, request_data=payload)
         except requests.exceptions.RequestException as exc:
             logger.error("Kotak %s network error; order state UNKNOWN: %s", action, exc)
             return {
@@ -522,10 +583,12 @@ class KotakNeoAdapter(BrokerAdapter):
         headers = self._headers(token, content_type="application/json")
         try:
             resp = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+            _log_broker_response("positions", "GET", url, resp)
             # If 404, fallback to alternative endpoint path
             if resp.status_code == 404:
                 alt_url = self._endpoint("/Orders/2.0/quick/user/positions", token)
                 resp = requests.get(alt_url, headers=headers, timeout=REQUEST_TIMEOUT)
+                _log_broker_response("positions (fallback)", "GET", alt_url, resp)
         except requests.exceptions.RequestException as e:
             raise RuntimeError(f"Kotak positions network error: {e}")
 
@@ -620,6 +683,7 @@ class KotakNeoAdapter(BrokerAdapter):
         headers = self._headers(token, content_type="application/json")
         try:
             resp = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+            _log_broker_response("orders", "GET", url, resp)
         except requests.exceptions.RequestException as e:
             raise RuntimeError(f"Kotak order book network error: {e}")
 
@@ -1076,6 +1140,7 @@ class KotakNeoAdapter(BrokerAdapter):
                 data={"jData": json.dumps(payload)},
                 timeout=REQUEST_TIMEOUT,
             )
+            _log_broker_response("cancel", "POST", url, resp, request_data=payload)
         except requests.exceptions.RequestException as exc:
             logger.error("Kotak cancel network error for %s; state UNKNOWN: %s", order_id, exc)
             result.update({"success": False, "order_id": str(order_id), "unknown_state": True,
