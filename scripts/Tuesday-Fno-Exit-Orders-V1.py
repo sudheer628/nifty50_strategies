@@ -172,15 +172,15 @@ def is_market_hours_ist(ref_dt: Optional[datetime] = None) -> Tuple[bool, str]:
     except Exception as exc:
         logger.debug("Could not verify holiday calendar: %s", exc)
 
-    # Precision at seconds level: market strictly closes at 15:30:00 IST
+    # Precision at seconds level: F&O trading closes at 15:45:00 IST
     current_time_sec = now_ist.hour * 3600 + now_ist.minute * 60 + now_ist.second
     market_open_sec = 9 * 3600 + 15 * 60      # 09:15:00 IST
-    market_close_sec = 15 * 3600 + 30 * 60    # 15:30:00 IST
+    market_close_sec = 15 * 3600 + 45 * 60    # 15:45:00 IST
 
     if current_time_sec < market_open_sec:
         return False, f"Pre-market ({now_ist.strftime('%H:%M:%S')} IST < 09:15:00 IST); market not open"
     if current_time_sec >= market_close_sec:
-        return False, f"Post-market ({now_ist.strftime('%H:%M:%S')} IST >= 15:30:00 IST); market is closed"
+        return False, f"Post-market ({now_ist.strftime('%H:%M:%S')} IST >= 15:45:00 IST); market is closed"
 
     return True, f"Market is open ({now_ist.strftime('%H:%M:%S')} IST)"
 
