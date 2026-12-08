@@ -325,7 +325,8 @@ def collect_once(force_static: bool = False, force_entry: bool = False, dry_run:
 
     if active and active.get("week_start_date") == today_str:
         entry_st = active.get("entry_status")
-        if entry_st in TERMINAL_ENTRY_ABORT_STATUSES or (entry_st and entry_st not in ("FILLED", "PAPER_ENTRY")):
+        # PREFLIGHT_FAILED = rejected before any order was sent, so a later tick may retry.
+        if entry_st != "PREFLIGHT_FAILED" and (entry_st in TERMINAL_ENTRY_ABORT_STATUSES or (entry_st and entry_st not in ("FILLED", "PAPER_ENTRY"))):
             logger.info(
                 "Cycle for today (%s) has entry_status='%s'. Skipping collection and preventing duplicate entry.",
                 today_str, entry_st
@@ -519,7 +520,7 @@ def collect_once(force_static: bool = False, force_entry: bool = False, dry_run:
                         today_str, entry_st
                     )
                     return True
-                if entry_st in TERMINAL_ENTRY_ABORT_STATUSES or (entry_st and entry_st not in ("FILLED", "PAPER_ENTRY")):
+                if entry_st != "PREFLIGHT_FAILED" and (entry_st in TERMINAL_ENTRY_ABORT_STATUSES or (entry_st and entry_st not in ("FILLED", "PAPER_ENTRY"))):
                     logger.info(
                         "Cycle already aborted/skipped for today (%s) with entry_status='%s'. Aborting duplicate entry.",
                         today_str, entry_st
