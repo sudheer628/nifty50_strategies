@@ -817,7 +817,11 @@ class KotakNeoAdapter(BrokerAdapter):
         payload = {"seg": "ALL", "exch": "ALL", "prod": "ALL"}
         headers = self._headers(token, content_type="application/x-www-form-urlencoded")
         try:
-            resp = requests.post(url, headers=headers, data=payload, timeout=REQUEST_TIMEOUT)
+            # Kotak Neo POSTs are form-encoded with a single 'jData' field, like orders and cancel.
+            resp = requests.post(
+                url, headers=headers, data={"jData": json.dumps(payload)}, timeout=REQUEST_TIMEOUT
+            )
+            _log_broker_response("limits", "POST", url, resp, request_data=payload)
             if resp.status_code != 200:
                 raise RuntimeError(f"Kotak limits HTTP {resp.status_code}: {resp.text[:300]}")
             body = resp.json()
@@ -832,15 +836,15 @@ class KotakNeoAdapter(BrokerAdapter):
             if isinstance(data, list) and data:
                 data = data[0]
 
-            funds = (
-                data.get("Net")
-                or data.get("availableMargin")
-                or data.get("availableCash")
-                or data.get("cashBalance")
-                or data.get("collateralVal")
-                or 0.0
-            )
-            return float(_to_float(funds))
+            # CollateralValue is the sole source of available funds (verified against the live
+            # account). Fail closed if it is missing or not numeric rather than guessing.
+            raw_collateral = data.get("CollateralValue")
+            try:
+                return float(raw_collateral)
+            except (TypeError, ValueError):
+                raise RuntimeError(
+                    f"Kotak limits response has no numeric CollateralValue: {str(body)[:300]}"
+                )
         except Exception as exc:
             logger.error("Kotak get_available_funds failed: %s", exc)
             raise

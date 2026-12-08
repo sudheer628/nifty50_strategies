@@ -189,13 +189,11 @@ class TestKotakTokenAndFunds:
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.json.return_value = {
-            "stat": "Ok",
-            "stCode": 200,
-            "data": {
-                "Net": 350000.50,
-                "availableMargin": 350000.50,
-                "cashBalance": 350000.50,
-            },
+            "Category": "CLIENT",
+            "CollateralValue": "350000.50",
+            "Net": "999999.00",
+            "availableMargin": "999999.00",
+            "cashBalance": "999999.00",
         }
         mock_post.return_value = mock_resp
 
@@ -203,6 +201,39 @@ class TestKotakTokenAndFunds:
         funds = adapter.get_available_funds("valid_token")
         assert funds == 350000.50
         assert mock_post.called
+
+    @patch("requests.post")
+    def test_get_available_funds_uses_jdata_envelope(self, mock_post):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"CollateralValue": "1000.0"}
+        mock_post.return_value = mock_resp
+
+        KotakNeoAdapter().get_available_funds("valid_token")
+
+        data = mock_post.call_args.kwargs["data"]
+        assert list(data.keys()) == ["jData"]
+        assert json.loads(data["jData"]) == {"seg": "ALL", "exch": "ALL", "prod": "ALL"}
+
+    @patch("requests.post")
+    def test_get_available_funds_http_500_raises_with_status(self, mock_post):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 500
+        mock_resp.text = ""
+        mock_post.return_value = mock_resp
+
+        with pytest.raises(RuntimeError, match="Kotak limits HTTP 500"):
+            KotakNeoAdapter().get_available_funds("valid_token")
+
+    @patch("requests.post")
+    def test_get_available_funds_fails_closed_without_collateral_value(self, mock_post):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"Net": "37797.77", "availableMargin": "37797.77"}
+        mock_post.return_value = mock_resp
+
+        with pytest.raises(RuntimeError, match="no numeric CollateralValue"):
+            KotakNeoAdapter().get_available_funds("valid_token")
 
     def test_preflight_entry_passes_with_sufficient_funds(self):
         call_contract = resolve_kotak_option_contract("06NOV2026", 24500, "CE", token=MOCK_TOKEN)
