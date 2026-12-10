@@ -28,7 +28,7 @@ daily_loss_cap_pts: 50          # combined open + closed loss at/below -50 -> fl
 # Safety
 product: "MIS"                  # must match the BUY config (MIS = Kotak auto square-off ~15:25 for F&O, a backstop to the 15:15 exit)
 lots: 1                         # used only by the paper (dry run) entry
-DRY_RUN: true                   # true = paper broker priced from the signals DB, no broker calls
+DRY_RUN: false                   # true = paper broker priced from the signals DB, no broker calls
 paper_sl_limit_buffer_pct: 2.0  # paper stop-limit buffer (mirrors the adapter default)
 kill_switch_file: "STOP"        # same STOP file as the buyer: flattens and exits
 

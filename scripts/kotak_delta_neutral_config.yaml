@@ -22,7 +22,7 @@ fill_poll_interval_seconds: 1.5
 order_tag: "KDN-BUY"
 
 # Safety controls
-DRY_RUN: true                   # Real orders only when set to false (flip together with the exit config)
+DRY_RUN: false                   # Real orders only when set to false (flip together with the exit config)
 skip_expiry_day: true           # Uses Redis key is_nifty_expiry_day ("yes"/"no")
 allow_bs_fallback: false        # false = skip the minute when the signals DB row is stale (same data as the research)
 kill_switch_file: "STOP"        # File in repo root that halts trading immediately
