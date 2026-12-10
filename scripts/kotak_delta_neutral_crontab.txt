@@ -1,0 +1,21 @@
+# Intraday delta-neutral track (Kotak Neo) - crontab lines for the Ubuntu VM (clock is UTC).
+# Add with:  crontab -e   (paste the lines below), keep DRY_RUN: true in both YAML files until go-live.
+# IST = UTC + 5:30.   Mon-Fri only; expiry days / holidays are skipped inside the scripts via Redis.
+#
+# Existing Tuesday / Thursday (Upstox) cron jobs are NOT touched by anything here.
+
+# --- BUY: starts 09:29 IST, waits for 09:30:15, checks once a minute, stops after the first fill or at 10:45 IST
+59 3 * * 1-5   cd /home/ubuntu/nifty50_strategies && /usr/bin/flock -n /tmp/kdn_buy.lock .venv/bin/python scripts/kotak_delta_neutral_buy.py --loop >> /home/ubuntu/logs/kdn_buy_cron_$(date +\%F).log 2>&1
+# restart insurance for the BUY loop (09:30-10:50 IST); harmless when it is already running or already entered
+*/5 4-5 * * 1-5 cd /home/ubuntu/nifty50_strategies && /usr/bin/flock -n /tmp/kdn_buy.lock .venv/bin/python scripts/kotak_delta_neutral_buy.py --loop >> /home/ubuntu/logs/kdn_buy_cron_$(date +\%F).log 2>&1
+
+# --- SELL: starts 09:28 IST, waits for a FILLED entry, manages stops until DONE (loop ends 15:20 IST)
+# (the script holds its own single-instance lock, so no flock here)
+58 3 * * 1-5   cd /home/ubuntu/nifty50_strategies && .venv/bin/python scripts/kotak_delta_neutral_exit.py >> /home/ubuntu/logs/kdn_exit_cron_$(date +\%F).log 2>&1
+# restart insurance for the SELL watcher (09:30-15:25 IST); exits immediately if today is already DONE
+*/5 4-9 * * 1-5 cd /home/ubuntu/nifty50_strategies && .venv/bin/python scripts/kotak_delta_neutral_exit.py >> /home/ubuntu/logs/kdn_exit_cron_$(date +\%F).log 2>&1
+
+# --- WATCHDOG (runs before Kotak's MIS auto square-off at ~15:25 IST, which charges a fee per order)
+# 15:18 IST and 15:22 IST: cancel any open KDN stop and sell any quantity still open, with a Discord alert if it had to act
+48 9 * * 1-5   cd /home/ubuntu/nifty50_strategies && .venv/bin/python scripts/kotak_delta_neutral_exit.py --flatten-only >> /home/ubuntu/logs/kdn_watchdog_$(date +\%F).log 2>&1
+52 9 * * 1-5   cd /home/ubuntu/nifty50_strategies && .venv/bin/python scripts/kotak_delta_neutral_exit.py --flatten-only >> /home/ubuntu/logs/kdn_watchdog_$(date +\%F).log 2>&1

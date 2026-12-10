@@ -86,11 +86,13 @@ def _base_cfg(tmp_path: Path, **overrides) -> kdn.DeltaNeutralConfig:
     return kdn.DeltaNeutralConfig(**defaults)
 
 
-def test_select_itm_strikes_rounds_nearest_50_and_applies_100_offset():
-    assert kdn.select_itm_strikes(25602.35) == (25600, 25500, 25700)
-    assert kdn.select_itm_strikes(25624.9) == (25600, 25500, 25700)
-    assert kdn.select_itm_strikes(25625.0) == (25650, 25550, 25750)
-    assert kdn.select_itm_strikes(25649.0) == (25650, 25550, 25750)
+def test_select_itm1_strikes_ce_just_below_and_pe_just_above_spot():
+    # (atm, ce, pe): CE = strike strictly below spot, PE = strike strictly above spot
+    assert kdn.select_itm1_strikes(25602.35) == (25600, 25600, 25650)
+    assert kdn.select_itm1_strikes(25624.9) == (25600, 25600, 25650)
+    assert kdn.select_itm1_strikes(25625.0) == (25650, 25600, 25650)
+    assert kdn.select_itm1_strikes(25649.0) == (25650, 25600, 25650)
+    assert kdn.select_itm1_strikes(25600.0) == (25600, 25550, 25650)  # on a strike: both legs still strictly ITM
 
 
 def test_black_scholes_r0_iv_and_delta_recovery():
@@ -135,8 +137,8 @@ def test_signals_db_fresh_row_triggers_dry_run_without_locking_live(tmp_path: Pa
         tmp_path, now_ist,
         row_ts=int(now_ist.timestamp()) - 15,
         spot=25605.0,
-        ce_strike=25500, ce_delta=0.6120, ce_ltp=215.0,
-        pe_strike=25700, pe_delta=-0.6010, pe_ltp=205.0,
+        ce_strike=25600, ce_delta=0.6120, ce_ltp=215.0,
+        pe_strike=25650, pe_delta=-0.6010, pe_ltp=205.0,
     )
     cfg = _base_cfg(tmp_path, dry_run=True, lots=1, limit_price_buffer_pct=1.0)
     monkeypatch.setenv("TEST_MODE", "true")
@@ -152,6 +154,7 @@ def test_signals_db_fresh_row_triggers_dry_run_without_locking_live(tmp_path: Pa
     assert res["decision"] == "TRIGGER_ENTRY"
     assert res["delta_sum"] == pytest.approx(0.0110, abs=1e-6)
     assert res["source"].startswith("signals_db(")
+    assert (res["call_strike"], res["put_strike"]) == (25600, 25650)  # ITM1 pair
     assert not mock_post_order.called
     assert kdn.get_live_entry_today(Path(cfg.state_db_path), "2026-12-10") is None
 
@@ -162,8 +165,8 @@ def test_delta_out_of_threshold_skips_entry(tmp_path: Path, monkeypatch):
         tmp_path, now_ist,
         row_ts=int(now_ist.timestamp()) - 10,
         spot=25602.35,
-        ce_strike=25500, ce_delta=0.6120,
-        pe_strike=25700, pe_delta=-0.5568,
+        ce_strike=25600, ce_delta=0.6120,
+        pe_strike=25650, pe_delta=-0.5568,
     )
     cfg = _base_cfg(tmp_path, dry_run=False)
     redis = FakeRedis({"is_market_holiday": "no", "is_nifty_expiry_day": "no", "nifty_next_option_expiry_date": "2026-12-15"})
@@ -176,9 +179,31 @@ def test_delta_out_of_threshold_skips_entry(tmp_path: Path, monkeypatch):
     assert res["entered"] is False
 
 
-def test_stale_signals_db_falls_back_to_kotak_black_scholes(tmp_path: Path, monkeypatch):
+def test_stale_signals_db_skips_the_minute_by_default(tmp_path: Path):
     now_ist = datetime(2026, 12, 10, 9, 40, 15, tzinfo=IST)
-    expiry = date(2026, 12, 15)
+    _create_signals_db(
+        tmp_path, now_ist,
+        row_ts=int(now_ist.timestamp()) - 120,  # 120s old > 90s limit
+        spot=25600.0,
+        ce_strike=25550, ce_delta=0.90,
+        pe_strike=25650, pe_delta=-0.10,
+    )
+    cfg = _base_cfg(tmp_path, dry_run=True)
+    assert cfg.allow_bs_fallback is False
+    redis = FakeRedis({"is_market_holiday": "no", "is_nifty_expiry_day": "no", "nifty_next_option_expiry_date": "2026-12-15"})
+
+    with patch("common.calendar_utils.check_nse_holiday", return_value=False), \
+         patch.object(kdn, "fetch_kotak_bs_snapshot") as mock_fallback:
+        res = kdn.run_single_iteration(cfg=cfg, now_ist=now_ist, redis_client=redis)
+
+    assert res["status"] == "SKIP_STALE_SIGNALS"
+    assert res["entered"] is False
+    assert res["reason"].startswith("signals_db_stale:")
+    assert not mock_fallback.called
+
+
+def test_stale_signals_db_falls_back_to_kotak_black_scholes_when_enabled(tmp_path: Path, monkeypatch):
+    now_ist = datetime(2026, 12, 10, 9, 40, 15, tzinfo=IST)
     t_years = (datetime(2026, 12, 15, 15, 30, tzinfo=IST) - now_ist).total_seconds() / (365.0 * 24.0 * 3600.0)
 
     # Create a stale row (120s old > 90s limit)
@@ -191,11 +216,11 @@ def test_stale_signals_db_falls_back_to_kotak_black_scholes(tmp_path: Path, monk
     )
 
     spot = 25600.0
-    # At equal spot midpoint + equal sigma, check fallback price computation runs cleanly
-    ce_ltp = kdn.bs_option_price_r0(spot, 25500.0, t_years, 0.16, "CE")
-    pe_ltp = kdn.bs_option_price_r0(spot, 25700.0, t_years, 0.16, "PE")
+    # Spot exactly on a strike: ITM1 CE = 25550 (below), PE = 25650 (above)
+    ce_ltp = kdn.bs_option_price_r0(spot, 25550.0, t_years, 0.16, "CE")
+    pe_ltp = kdn.bs_option_price_r0(spot, 25650.0, t_years, 0.16, "PE")
 
-    cfg = _base_cfg(tmp_path, dry_run=True)
+    cfg = _base_cfg(tmp_path, dry_run=True, allow_bs_fallback=True)
     redis = FakeRedis({"is_market_holiday": "no", "is_nifty_expiry_day": "no", "nifty_next_option_expiry_date": "2026-12-15"})
 
     fake_adapter = MagicMock()
@@ -213,16 +238,16 @@ def test_stale_signals_db_falls_back_to_kotak_black_scholes(tmp_path: Path, monk
          patch("common.entry_order_manager.get_broker_token", return_value="LIVE_TOK"), \
          patch("common.broker_adapters.get_broker_adapter", return_value=fake_adapter), \
          patch("common.kotak_neo_adapter.resolve_kotak_option_contract", side_effect=[
-             {"instrument_token": "111", "trading_symbol": "NIFTY26D1525500CE", "option_type": "CE"},
-             {"instrument_token": "222", "trading_symbol": "NIFTY26D1525700PE", "option_type": "PE"},
+             {"instrument_token": "111", "trading_symbol": "NIFTY26D1525550CE", "option_type": "CE"},
+             {"instrument_token": "222", "trading_symbol": "NIFTY26D1525650PE", "option_type": "PE"},
          ]), \
          patch.object(kdn, "_fetch_kotak_quote", side_effect=fake_quote):
         res = kdn.run_single_iteration(cfg=cfg, now_ist=now_ist, redis_client=redis)
 
     assert res["source"].startswith("kotak_bs_fallback(signals_db_stale:")
     assert res["atm_strike"] == 25600
-    assert res["call_strike"] == 25500
-    assert res["put_strike"] == 25700
+    assert res["call_strike"] == 25550
+    assert res["put_strike"] == 25650
 
 
 def test_live_entry_places_paired_limit_buys_and_enforces_daily_guard(tmp_path: Path, monkeypatch):
@@ -231,8 +256,8 @@ def test_live_entry_places_paired_limit_buys_and_enforces_daily_guard(tmp_path: 
         tmp_path, now_ist,
         row_ts=int(now_ist.timestamp()) - 10,
         spot=25600.0,
-        ce_strike=25500, ce_delta=0.6050, ce_ltp=210.0,
-        pe_strike=25700, pe_delta=-0.6000, pe_ltp=200.0,
+        ce_strike=25550, ce_delta=0.6050, ce_ltp=210.0,
+        pe_strike=25650, pe_delta=-0.6000, pe_ltp=200.0,
     )
     cfg = _base_cfg(tmp_path, dry_run=False, fill_timeout_seconds=1.0, fill_poll_interval_seconds=0.1)
     redis = FakeRedis({
@@ -272,8 +297,8 @@ def test_live_entry_places_paired_limit_buys_and_enforces_daily_guard(tmp_path: 
          patch("common.entry_order_manager.fetch_broker_positions", return_value={"data": []}), \
          patch("common.broker_adapters.get_broker_adapter", return_value=fake_adapter), \
          patch("common.kotak_neo_adapter.resolve_kotak_option_contract", side_effect=[
-             {"instrument_token": "111", "trading_symbol": "NIFTY26D1525500CE", "option_type": "CE", "strike": 25500},
-             {"instrument_token": "222", "trading_symbol": "NIFTY26D1525700PE", "option_type": "PE", "strike": 25700},
+             {"instrument_token": "111", "trading_symbol": "NIFTY26D1525550CE", "option_type": "CE", "strike": 25550},
+             {"instrument_token": "222", "trading_symbol": "NIFTY26D1525650PE", "option_type": "PE", "strike": 25650},
          ]), \
          patch("common.unified_strategy_store.broker_execution_lock", return_value=NoopLock()):
         res1 = kdn.run_single_iteration(cfg=cfg, now_ist=now_ist, redis_client=redis)
@@ -293,6 +318,11 @@ def test_live_entry_places_paired_limit_buys_and_enforces_daily_guard(tmp_path: 
     assert saved is not None
     assert saved["call_order_id"] == "KDN-CE-1"
     assert saved["put_order_id"] == "KDN-PE-1"
+    # hand-off to kotak_delta_neutral_exit.py
+    assert saved["status"] == "FILLED"
+    assert (saved["call_token"], saved["put_token"]) == ("111", "222")
+    assert saved["exit_owner"] == "KDN-EXIT" and saved["filled_at_ist"]
+    assert (saved["call_strike"], saved["put_strike"]) == (25550, 25650)
 
 
 def test_partial_fill_timeout_unwinds_filled_leg(tmp_path: Path):
@@ -301,8 +331,8 @@ def test_partial_fill_timeout_unwinds_filled_leg(tmp_path: Path):
         tmp_path, now_ist,
         row_ts=int(now_ist.timestamp()) - 10,
         spot=25600.0,
-        ce_strike=25500, ce_delta=0.6000, ce_ltp=210.0,
-        pe_strike=25700, pe_delta=-0.6000, pe_ltp=200.0,
+        ce_strike=25550, ce_delta=0.6000, ce_ltp=210.0,
+        pe_strike=25650, pe_delta=-0.6000, pe_ltp=200.0,
     )
     cfg = _base_cfg(tmp_path, dry_run=False, fill_timeout_seconds=0.05, fill_poll_interval_seconds=0.02)
     redis = FakeRedis({"is_market_holiday": "no", "is_nifty_expiry_day": "no", "nifty_next_option_expiry_date": "2026-12-15", "NIFTY_LOT_SIZE": "65"})
@@ -334,8 +364,8 @@ def test_partial_fill_timeout_unwinds_filled_leg(tmp_path: Path):
          patch("common.entry_order_manager.fetch_broker_positions", return_value={"data": []}), \
          patch("common.broker_adapters.get_broker_adapter", return_value=fake_adapter), \
          patch("common.kotak_neo_adapter.resolve_kotak_option_contract", side_effect=[
-             {"instrument_token": "111", "trading_symbol": "NIFTY26D1525500CE", "option_type": "CE", "strike": 25500},
-             {"instrument_token": "222", "trading_symbol": "NIFTY26D1525700PE", "option_type": "PE", "strike": 25700},
+             {"instrument_token": "111", "trading_symbol": "NIFTY26D1525550CE", "option_type": "CE", "strike": 25550},
+             {"instrument_token": "222", "trading_symbol": "NIFTY26D1525650PE", "option_type": "PE", "strike": 25650},
          ]), \
          patch("common.unified_strategy_store.broker_execution_lock", return_value=NoopLock()):
         res = kdn.run_single_iteration(cfg=cfg, now_ist=now_ist, redis_client=redis)
@@ -351,16 +381,18 @@ def test_load_config_yaml_and_fallback_parser(tmp_path: Path):
         'window_start_ist: "09:25"\n'
         'window_end_ist: "10:45"\n'
         "allowed_weekdays: [4] # Friday only\n"
-        "itm_offset: 100 # inline comment\n"
+        "strike_step: 50 # inline comment\n"
         "delta_threshold: 0.02\n"
         "DRY_RUN: true\n"
-        "skip_expiry_day: false\n",
+        "skip_expiry_day: false\n"
+        "allow_bs_fallback: true\n",
         encoding="utf-8",
     )
     loaded = kdn.load_config(cfg_file)
     assert loaded.window_start_ist == "09:25"
     assert loaded.allowed_weekdays == (4,)
-    assert loaded.itm_offset == 100
+    assert loaded.strike_step == 50
+    assert loaded.allow_bs_fallback is True
     assert loaded.delta_threshold == pytest.approx(0.02)
     assert loaded.dry_run is True
     assert loaded.skip_expiry_day is False
@@ -368,11 +400,12 @@ def test_load_config_yaml_and_fallback_parser(tmp_path: Path):
     flat = kdn._fallback_parse_flat_yaml(cfg_file.read_text(encoding="utf-8"))
     assert flat["allowed_weekdays"] == [4]
     assert flat["DRY_RUN"] is True
-    assert flat["itm_offset"] == 100
+    assert flat["strike_step"] == 50
     assert flat["skip_expiry_day"] is False
+    assert flat["allow_bs_fallback"] is True
 
 
-def test_allowed_weekdays_friday_only_and_posix_fallback(tmp_path: Path):
+def test_allowed_weekdays_guard_and_default_config(tmp_path: Path):
     thursday_ist = datetime(2026, 12, 10, 9, 35, tzinfo=IST)  # weekday() == 3 (Thursday)
     friday_ist = datetime(2026, 12, 11, 9, 35, tzinfo=IST)    # weekday() == 4 (Friday)
     cfg = _base_cfg(tmp_path, allowed_weekdays=(4,))
@@ -382,7 +415,10 @@ def test_allowed_weekdays_friday_only_and_posix_fallback(tmp_path: Path):
         assert "allowed_weekdays" in (kdn.resolve_skip_reason(thursday_ist, cfg, redis) or "")
         assert kdn.resolve_skip_reason(friday_ist, cfg, redis) is None
 
-    # Default config loads Friday-only test guard from scripts/kotak_delta_neutral_config.yaml
+    # Shipped default config: Mon-Fri (Redis skips expiry/holidays), 09:30 start, paper mode, no BS fallback
     default_cfg = kdn.load_config()
-    assert default_cfg.allowed_weekdays == (4,)
+    assert default_cfg.allowed_weekdays == (0, 1, 2, 3, 4)
+    assert default_cfg.window_start_ist == "09:30"
     assert default_cfg.dry_run is True
+    assert default_cfg.allow_bs_fallback is False
+    assert default_cfg.product == "MIS"

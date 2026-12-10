@@ -1,0 +1,37 @@
+# Configuration for kotak_delta_neutral_exit.py (SELL logic of the intraday delta-neutral track)
+# Companion of kotak_delta_neutral_config.yaml (BUY). Times are IST; the VM clock is UTC.
+
+# The rule (all distances are option-premium points)
+loser_cut_pts: 8          # stop on each leg = buy price - 8
+kept_stop_pts: 30         # after one leg is out, the other leg's stop = its price at that moment - 30
+trail_arm_pts: 60         # trailing starts once the kept leg is 60 above its price at the cut
+trail_giveback_pts: 40    # then the stop follows 40 below the best price (only moves up)
+time_exit_ist: "15:15"    # sell whatever is still open (cancel stops first, then market)
+
+# Process timing
+start_ist: "09:28"
+entry_wait_until_ist: "10:50"   # no FILLED entry by then -> nothing to manage, exit quietly
+loop_end_ist: "15:20"           # hard stop of the loop; Discord alert if anything is still open
+poll_seconds: 2
+
+# Stop-order handling (Kotak blocks SL-M on options, so stops are SL-limit; the limit buffer is the
+# adapter setting KOTAK_STOP_LIMIT_BUFFER_PCT, default 2% below the trigger)
+modify_min_step_pts: 2          # ignore trail moves smaller than this
+modify_urgent_step_pts: 10      # bigger moves skip the min-interval wait
+modify_min_interval_s: 15       # smaller moves are rate limited to one per 15 s
+unfilled_sl_market_after_s: 10  # stop triggered but unfilled this long -> cancel and sell at market
+max_step_failures: 3            # repeated order failures -> close that leg at market
+position_check_s: 10            # how often to compare broker quantity with ours (catches a manual/scalper-pro sell)
+daily_loss_cap_pts: 50          # combined open + closed loss at/below -50 -> flatten
+
+# Safety
+product: "MIS"                  # must match the BUY config (MIS = Kotak auto square-off ~15:25 for F&O, a backstop to the 15:15 exit)
+lots: 1                         # used only by the paper (dry run) entry
+DRY_RUN: true                   # true = paper broker priced from the signals DB, no broker calls
+paper_sl_limit_buffer_pct: 2.0  # paper stop-limit buffer (mirrors the adapter default)
+kill_switch_file: "STOP"        # same STOP file as the buyer: flattens and exits
+
+# Data, ledger and logs (Ubuntu VM1 paths)
+signals_db_dir: "/home/ubuntu/sqlite"
+state_db_path: "/home/ubuntu/sqlite/strategies/kotak_delta_neutral.db"
+log_dir: "/home/ubuntu/logs"

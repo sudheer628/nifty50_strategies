@@ -2,20 +2,23 @@
 """
 Kotak Neo NIFTY50 Delta-Neutral ITM Paired BUY Script.
 
-Runs every minute during the 09:25-10:45 IST Monday-Friday window:
+Runs every minute during the 09:30-10:45 IST Monday-Friday window
+(expiry days and holidays are skipped via Redis):
   1. Checks STOP kill switch, holiday/expiry Redis flags, and daily SQLite guard.
-  2. Reads NIFTY50 spot LTP and ITM CE/PE option chain deltas from the signals
-     SQLite DB (read-only, max age 90s), falling back to Kotak Neo quotes +
-     Black-Scholes delta (r=0, IV solved from option price) when stale/absent.
-  3. Computes fresh strikes every minute:
-       ATM = LTP rounded to nearest strike_step (50)
-       CE = ATM - itm_offset (100), PE = ATM + itm_offset (100)
+  2. Reads NIFTY50 spot LTP and ITM1 CE/PE option chain deltas from the signals
+     SQLite DB (read-only, max age 90s). If the row is stale/absent the minute is
+     SKIPPED (same data as the research); the Kotak Black-Scholes fallback is
+     used only when allow_bs_fallback is true.
+  3. Computes fresh ITM1 strikes every minute (common.expiry.itm1_strikes):
+       CE = strike just BELOW spot, PE = strike just ABOVE spot
      for the nearest weekly expiry.
   4. When -delta_threshold <= (ce_delta + pe_delta) <= +delta_threshold, submits
      paired LIMIT BUY orders (marketable buffer above ask/LTP) for CE and PE
      on Kotak Neo under broker_execution_lock("kotak"), polls until fill timeout,
      and atomically rolls back any orphaned leg.
   5. Persists at most one live entry per day in SQLite and stops for the day.
+     On a full fill the row is marked FILLED with fill prices + instrument tokens;
+     the separate exit script (kotak_delta_neutral_exit.py) takes over from there.
 """
 
 from __future__ import annotations
@@ -49,6 +52,15 @@ ACTIVE_ORDER_STATUSES = (
 )
 FILLED_STATUSES = ("complete", "completed", "filled")
 REJECTED_OR_CANCELLED_STATUSES = ("cancelled", "canceled", "rejected", "expired")
+# Hand-off columns read by kotak_delta_neutral_exit.py (added with safe ALTER TABLE).
+EXTRA_ENTRY_COLUMNS = (
+    ("call_token", "TEXT"),
+    ("put_token", "TEXT"),
+    ("call_avg_price", "REAL"),
+    ("put_avg_price", "REAL"),
+    ("filled_at_ist", "TEXT"),
+    ("exit_owner", "TEXT"),
+)
 LIVE_LOCK_STATUSES = ("PENDING_SUBMIT", "FILLED", "ROLLED_BACK", "UNWIND_FAILED", "CANCELLED_UNFILLED")
 
 
@@ -56,21 +68,21 @@ LIVE_LOCK_STATUSES = ("PENDING_SUBMIT", "FILLED", "ROLLED_BACK", "UNWIND_FAILED"
 class DeltaNeutralConfig:
     """Validated runtime settings loaded from YAML config."""
 
-    window_start_ist: str = "09:25"
+    window_start_ist: str = "09:30"
     window_end_ist: str = "10:45"
     poll_offset_seconds: int = 15
     allowed_weekdays: tuple[int, ...] = (0, 1, 2, 3, 4)
     strike_step: int = 50
-    itm_offset: int = 100
     delta_threshold: float = 0.02
     lots: int = 1
-    product: str = "NRML"
+    product: str = "MIS"
     limit_price_buffer_pct: float = 1.0
     fill_timeout_seconds: float = 15.0
     fill_poll_interval_seconds: float = 1.5
     order_tag: str = "KDN-BUY"
     dry_run: bool = True
     skip_expiry_day: bool = True
+    allow_bs_fallback: bool = False
     kill_switch_file: str = "STOP"
     signals_db_dir: str = "/home/ubuntu/sqlite"
     signals_max_age_seconds: int = 90
@@ -158,7 +170,7 @@ def load_config(config_path: Path | None = None) -> DeltaNeutralConfig:
 
     dry_raw = raw.get("DRY_RUN", raw.get("dry_run", True))
     dry_run = bool(dry_raw) if isinstance(dry_raw, bool) else str(dry_raw).strip().lower() != "false"
-    product = str(raw.get("product", "NRML")).strip().upper()
+    product = str(raw.get("product", "MIS")).strip().upper()
     if product not in ("NRML", "MIS"):
         raise ValueError(f"Unsupported Kotak product {product!r}; expected 'NRML' or 'MIS'")
     raw_days = raw.get("allowed_weekdays", [0, 1, 2, 3, 4])
@@ -170,12 +182,11 @@ def load_config(config_path: Path | None = None) -> DeltaNeutralConfig:
         allowed_weekdays = tuple(int(x.strip()) for x in str(raw_days).split(",") if x.strip())
 
     return DeltaNeutralConfig(
-        window_start_ist=str(raw.get("window_start_ist", "09:25")),
+        window_start_ist=str(raw.get("window_start_ist", "09:30")),
         window_end_ist=str(raw.get("window_end_ist", "10:45")),
         poll_offset_seconds=int(raw.get("poll_offset_seconds", 15)),
         allowed_weekdays=allowed_weekdays,
         strike_step=int(raw.get("strike_step", 50)),
-        itm_offset=int(raw.get("itm_offset", 100)),
         delta_threshold=float(raw.get("delta_threshold", 0.02)),
         lots=int(raw.get("lots", 1)),
         product=product,
@@ -185,6 +196,7 @@ def load_config(config_path: Path | None = None) -> DeltaNeutralConfig:
         order_tag=str(raw.get("order_tag", "KDN-BUY")),
         dry_run=dry_run,
         skip_expiry_day=bool(raw.get("skip_expiry_day", True)),
+        allow_bs_fallback=bool(raw.get("allow_bs_fallback", False)),
         kill_switch_file=str(raw.get("kill_switch_file", "STOP")),
         signals_db_dir=str(raw.get("signals_db_dir", "/home/ubuntu/sqlite")),
         signals_max_age_seconds=int(raw.get("signals_max_age_seconds", 90)),
@@ -236,13 +248,25 @@ def is_within_window_ist(now_ist: datetime, cfg: DeltaNeutralConfig) -> bool:
     return _parse_hhmm(cfg.window_start_ist) <= hm <= _parse_hhmm(cfg.window_end_ist)
 
 
-def select_itm_strikes(spot_ltp: float, *, strike_step: int = 50, itm_offset: int = 100) -> tuple[int, int, int]:
-    """Compute (atm_strike, ce_strike, pe_strike) freshly from spot LTP."""
-    if spot_ltp <= 0 or strike_step <= 0 or itm_offset <= 0:
-        raise ValueError(f"Invalid inputs: spot={spot_ltp}, step={strike_step}, offset={itm_offset}")
+def select_itm1_strikes(spot_ltp: float, *, strike_step: int = 50) -> tuple[int, int, int]:
+    """Return (atm_strike, ce_strike, pe_strike) for the ITM1 pair.
+
+    CE = nearest strike strictly BELOW spot, PE = nearest strike strictly ABOVE spot.
+    Example (spot 25963, step 50): ATM 25950, CE 25950, PE 26000.
+
+    NOTE: common.expiry.itm1_strikes returns (put, call) - unpacked explicitly here
+    so the two can never be swapped by a caller.
+    """
+    from common.expiry import itm1_strikes
+
+    if spot_ltp <= 0 or strike_step <= 0:
+        raise ValueError(f"Invalid inputs: spot={spot_ltp}, step={strike_step}")
+    put_strike, call_strike = itm1_strikes(spot_ltp, step=strike_step)
+    if not (call_strike < spot_ltp < put_strike):
+        raise ValueError(f"ITM1 sanity check failed: CE={call_strike} spot={spot_ltp} PE={put_strike}")
     units = (Decimal(str(spot_ltp)) / Decimal(strike_step)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
     atm = int(units) * strike_step
-    return atm, atm - itm_offset, atm + itm_offset
+    return atm, int(call_strike), int(put_strike)
 
 
 def round_up_to_tick(price: float, tick: float = TICK_SIZE) -> float:
@@ -460,9 +484,7 @@ def read_signals_db_snapshot(
     if spot <= 0:
         return None, "signals_db_invalid_spot"
 
-    atm, call_strike, put_strike = select_itm_strikes(
-        spot, strike_step=cfg.strike_step, itm_offset=cfg.itm_offset
-    )
+    atm, call_strike, put_strike = select_itm1_strikes(spot, strike_step=cfg.strike_step)
     surface = payload.get("option_chain_surface") or {}
     if not isinstance(surface, dict):
         return None, "signals_db_no_surface"
@@ -567,9 +589,7 @@ def fetch_kotak_bs_snapshot(
     if spot <= 0:
         raise RuntimeError("Kotak fallback failed to obtain valid NIFTY50 spot LTP")
 
-    atm, call_strike, put_strike = select_itm_strikes(
-        spot, strike_step=cfg.strike_step, itm_offset=cfg.itm_offset
-    )
+    atm, call_strike, put_strike = select_itm1_strikes(spot, strike_step=cfg.strike_step)
     expiry_str = format_expiry_angelone(expiry_date)
     monthly = is_monthly_expiry(expiry_date)
 
@@ -673,6 +693,11 @@ def _connect_state_db(db_path: Path) -> sqlite3.Connection:
         )
         """
     )
+    existing = {r[1] for r in conn.execute("PRAGMA table_info(daily_entries)").fetchall()}
+    for col, decl in EXTRA_ENTRY_COLUMNS:
+        if col not in existing:
+            conn.execute(f"ALTER TABLE daily_entries ADD COLUMN {col} {decl}")
+    conn.commit()
     return conn
 
 
@@ -749,9 +774,18 @@ def _finalize_live_entry(
     put_fill_status: str,
     fill_status: str,
     notes: str,
+    extra: dict[str, Any] | None = None,
 ) -> None:
     conn = _connect_state_db(db_path)
     try:
+        allowed = {c for c, _ in EXTRA_ENTRY_COLUMNS}
+        extra = {k: v for k, v in (extra or {}).items() if k in allowed}
+        if extra:
+            sets = ", ".join(f"{k} = ?" for k in extra)
+            conn.execute(
+                f"UPDATE daily_entries SET {sets} WHERE trade_date = ? AND dry_run = 0",
+                (*extra.values(), trade_date),
+            )
         conn.execute(
             """
             UPDATE daily_entries
@@ -926,6 +960,36 @@ def _poll_paired_fills(
     return ce_st, pe_st, call_row, put_row
 
 
+def _avg_fill_price(row: dict[str, Any] | None, fallback: float | None) -> float | None:
+    """Average fill price from a normalized Kotak order-book row (None when unknown)."""
+    try:
+        val = float((row or {}).get("average_price") or 0.0)
+    except (TypeError, ValueError):
+        val = 0.0
+    if val > 0:
+        return val
+    return fallback
+
+
+def _handoff_extra(
+    now_ist: datetime,
+    call_contract: dict[str, Any],
+    put_contract: dict[str, Any],
+    call_row: dict[str, Any] | None,
+    put_row: dict[str, Any] | None,
+    call_fallback: float | None,
+    put_fallback: float | None,
+) -> dict[str, Any]:
+    return {
+        "call_token": str(call_contract.get("instrument_token") or ""),
+        "put_token": str(put_contract.get("instrument_token") or ""),
+        "call_avg_price": _avg_fill_price(call_row, call_fallback),
+        "put_avg_price": _avg_fill_price(put_row, put_fallback),
+        "filled_at_ist": now_ist.isoformat(),
+        "exit_owner": "KDN-EXIT",
+    }
+
+
 def _execute_paired_kotak_limit_entry(
     *,
     snapshot: dict[str, Any],
@@ -1044,6 +1108,26 @@ def _execute_paired_kotak_limit_entry(
         except Exception:
             pass
 
+        if baseline_call_qty != 0 or baseline_put_qty != 0:
+            msg = (
+                f"Kotak already holds {call_contract['trading_symbol']} net={baseline_call_qty} / "
+                f"{put_contract['trading_symbol']} net={baseline_put_qty}; refusing to buy so the "
+                f"exit script cannot mix with another position."
+            )
+            day_logger.error("[ENTRY][POSITION_ALREADY_OPEN] %s", msg)
+            send_discord_alert("Kotak Delta-Neutral Entry Refused", msg, color=0xE67E22)
+            return {"status": "POSITION_ALREADY_OPEN", "entered": False, "error": msg}
+
+        shared = _shared_contract_conflict(
+            int(snapshot["call_strike"]), int(snapshot["put_strike"]),
+            call_contract["trading_symbol"], put_contract["trading_symbol"], expiry_date,
+        )
+        if shared:
+            msg = f"{shared}; refusing to buy so the Tue/Thu exit logic cannot sell our lots."
+            day_logger.error("[ENTRY][SHARED_CONTRACT] %s", msg)
+            send_discord_alert("Kotak Delta-Neutral Entry Refused", msg, color=0xE67E22)
+            return {"status": "SHARED_CONTRACT", "entered": False, "error": msg}
+
         reserved = _reserve_live_entry(
             state_db_path,
             trade_date,
@@ -1088,6 +1172,10 @@ def _execute_paired_kotak_limit_entry(
                 put_fill_status="FILLED",
                 fill_status="FILLED",
                 notes="Mock live execution",
+                extra=_handoff_extra(
+                    now_ist, call_contract, put_contract, None, None,
+                    snapshot["call_ref_price"], snapshot["put_ref_price"],
+                ),
             )
             return {"status": "FILLED", "entered": True, "call_order_id": call_oid, "put_order_id": put_oid}
 
@@ -1113,6 +1201,10 @@ def _execute_paired_kotak_limit_entry(
                 put_fill_status="FILLED",
                 fill_status="FILLED",
                 notes=note,
+                extra=_handoff_extra(
+                    now_ist, call_contract, put_contract, call_row, put_row,
+                    None, None,
+                ),
             )
             day_logger.info("[ENTRY][FILLED] %s", note)
             send_discord_alert("Kotak Delta-Neutral Entry Filled", note, color=0x2ECC71)
@@ -1182,6 +1274,37 @@ def _execute_paired_kotak_limit_entry(
         return {"status": final_status, "entered": True, "error": note}
 
 
+def _shared_contract_conflict(
+    call_strike: int, put_strike: int, call_symbol: str, put_symbol: str, expiry_date: date
+) -> str | None:
+    """Return a message if a Tuesday/Thursday cycle on Kotak is already authorised for one of our two contracts.
+
+    Those cycles (alpha FSM, 20% peak exit, cycle_pl_monitor) act on the whole broker position of any contract they
+    are authorised for (Redis key fno:kotak:enabled:{cycle}:{expiry}:{strike}:{type}). If we bought the same
+    contract they would sell our lots too, so we stay out. Fails open if Redis is unreachable (the open-position
+    check above still protects against contracts that are already held).
+    """
+    try:
+        from common.fno_keys import parse_enabled_key
+
+        redis = get_redis_client()
+        if redis is None:
+            return None
+        ours = {(int(call_strike), "CE"): call_symbol, (int(put_strike), "PE"): put_symbol}
+        for raw in redis.scan_iter(match="fno:kotak:enabled:*"):
+            key = raw.decode() if isinstance(raw, bytes) else str(raw)
+            info = parse_enabled_key(key, broker="kotak")
+            if not info:
+                continue
+            hit = ours.get((int(info.get("strike") or 0), str(info.get("option_type") or "").upper()))
+            exp = info.get("expiry")
+            if hit and (not exp or str(exp) == expiry_date.isoformat()):
+                return f"{hit} is already authorised for the {info.get('cycle')} cycle on Kotak ({key})"
+    except Exception as exc:  # never block the day because of a Redis hiccup
+        logger.warning("shared-contract check skipped: %s", exc)
+    return None
+
+
 def run_single_iteration(
     *,
     cfg: DeltaNeutralConfig,
@@ -1219,6 +1342,16 @@ def run_single_iteration(
 
     expiry_date = resolve_nearest_weekly_expiry(now_ist.date(), redis_client=redis_client)
     snapshot, db_status = read_signals_db_snapshot(now_ist=now_ist, cfg=cfg, explicit_spot=explicit_spot)
+
+    if snapshot is None and not cfg.allow_bs_fallback:
+        day_logger.info("tick=%s | SKIP_STALE_SIGNALS | %s", now_ist.strftime("%H:%M:%S"), db_status)
+        return {
+            "status": "SKIP_STALE_SIGNALS",
+            "entered": False,
+            "reason": db_status,
+            "timestamp_ist": now_ist.isoformat(),
+            "dry_run": cfg.dry_run,
+        }
 
     if snapshot is None:
         from common.entry_order_manager import get_broker_token
@@ -1287,7 +1420,7 @@ def run_single_iteration(
 
 
 def run_window_loop(cfg: DeltaNeutralConfig, *, explicit_spot: float | None = None) -> int:
-    """Sleep until 09:25 IST if started early, then check once per minute until 10:45 IST."""
+    """Sleep until window start (09:30 IST) if started early, then check once per minute until 10:45 IST."""
     now_ist = datetime.now(IST)
     day_logger = _setup_daily_file_logger(cfg.log_dir, now_ist)
 
@@ -1323,7 +1456,7 @@ def run_window_loop(cfg: DeltaNeutralConfig, *, explicit_spot: float | None = No
             )
             if res.get("status") == "PREFLIGHT_FAILED":
                 last_preflight_reason = str(res.get("error") or "PREFLIGHT_FAILED")
-            if res.get("status") in ("SKIPPED_DAY_GUARD", "KILL_SWITCH_ACTIVE"):
+            if res.get("status") in ("SKIPPED_DAY_GUARD", "KILL_SWITCH_ACTIVE", "POSITION_ALREADY_OPEN", "SHARED_CONTRACT"):
                 return 0
             if res.get("entered"):
                 return 0
