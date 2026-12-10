@@ -28,6 +28,8 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import requests
 
+from common.http_client import http_delete, http_get, http_post, http_put
+
 logger = logging.getLogger("broker_adapters")
 
 MOCK_TOKEN = "MOCK_TOKEN"
@@ -471,7 +473,7 @@ class UpstoxAdapter(BrokerAdapter):
 
     def fetch_positions(self, token: str) -> Dict[str, Any]:
         url = f"{self.base_url}/v2/portfolio/short-term-positions"
-        resp = requests.get(url, headers=self._headers(token), timeout=REQUEST_TIMEOUT)
+        resp = http_get(url, headers=self._headers(token), timeout=REQUEST_TIMEOUT)
         if resp.status_code != 200:
             raise RuntimeError(f"Positions HTTP {resp.status_code}: {resp.text[:400]}")
         body = resp.json()
@@ -481,7 +483,7 @@ class UpstoxAdapter(BrokerAdapter):
 
     def fetch_order_book(self, token: str) -> List[Dict[str, Any]]:
         url = f"{self.base_url}/v2/order/retrieve-all"
-        resp = requests.get(url, headers=self._headers(token), timeout=REQUEST_TIMEOUT)
+        resp = http_get(url, headers=self._headers(token), timeout=REQUEST_TIMEOUT)
         if resp.status_code != 200:
             raise RuntimeError(f"Order book HTTP {resp.status_code}: {resp.text[:400]}")
         body = resp.json()
@@ -500,7 +502,7 @@ class UpstoxAdapter(BrokerAdapter):
             return None
         url = f"{self.base_url}/v2/market-quote/quotes"
         params = {"instrument_key": instrument_token}
-        resp = requests.get(url, headers=self._headers(token), params=params, timeout=REQUEST_TIMEOUT)
+        resp = http_get(url, headers=self._headers(token), params=params, timeout=REQUEST_TIMEOUT)
         if resp.status_code != 200:
             logger.error("Upstox Quote HTTP %s: %s", resp.status_code, resp.text[:300])
             return None
@@ -534,7 +536,7 @@ class UpstoxAdapter(BrokerAdapter):
     ) -> Dict[str, Any]:
         url = f"{self.base_url}/v2/order/cancel"
         params = {"order_id": order_id}
-        resp = requests.delete(url, headers=self._headers(token), params=params, timeout=REQUEST_TIMEOUT)
+        resp = http_delete(url, headers=self._headers(token), params=params, timeout=REQUEST_TIMEOUT)
         try:
             body = resp.json()
         except Exception:
@@ -574,7 +576,7 @@ class UpstoxAdapter(BrokerAdapter):
             "is_amo": False,
         }
         url = f"{self.base_url}/v2/order/place"
-        resp = requests.post(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
+        resp = http_post(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
         return self._order_response("place", resp, payload)
 
     def place_exit_order_market(
@@ -601,7 +603,7 @@ class UpstoxAdapter(BrokerAdapter):
             "is_amo": False,
         }
         url = f"{self.base_url}/v2/order/place"
-        resp = requests.post(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
+        resp = http_post(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
         return self._order_response("place_market", resp, payload)
 
     def modify_exit_order_slm(
@@ -626,7 +628,7 @@ class UpstoxAdapter(BrokerAdapter):
             "tag": tag,
         }
         url = f"{self.base_url}/v2/order/modify"
-        resp = requests.put(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
+        resp = http_put(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
         return self._order_response("modify", resp, payload)
 
     def get_exit_product(
@@ -734,7 +736,7 @@ class AngelOneAdapter(BrokerAdapter):
 
     def fetch_positions(self, token: str) -> Dict[str, Any]:
         url = f"{self.base_url}/rest/secure/angelbroking/order/v1/getPosition"
-        resp = requests.get(url, headers=self._headers(token), timeout=REQUEST_TIMEOUT)
+        resp = http_get(url, headers=self._headers(token), timeout=REQUEST_TIMEOUT)
         if resp.status_code != 200:
             raise RuntimeError(f"Positions HTTP {resp.status_code}: {resp.text[:300]}")
         body = resp.json()
@@ -744,7 +746,7 @@ class AngelOneAdapter(BrokerAdapter):
 
     def fetch_order_book(self, token: str) -> List[Dict[str, Any]]:
         url = f"{self.base_url}/rest/secure/angelbroking/order/v1/getOrderBook"
-        resp = requests.get(url, headers=self._headers(token), timeout=REQUEST_TIMEOUT)
+        resp = http_get(url, headers=self._headers(token), timeout=REQUEST_TIMEOUT)
         if resp.status_code != 200:
             raise RuntimeError(f"Order book HTTP {resp.status_code}: {resp.text[:300]}")
         body = resp.json()
@@ -769,7 +771,7 @@ class AngelOneAdapter(BrokerAdapter):
             }
         }
         try:
-            resp = requests.post(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
+            resp = http_post(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
             if resp.status_code != 200 or not resp.text.strip():
                 logger.error("AngelOne Quote HTTP %d: %s", resp.status_code, resp.text[:300])
                 return None
@@ -799,7 +801,7 @@ class AngelOneAdapter(BrokerAdapter):
             "variety": variety,
             "orderid": str(order_id),
         }
-        resp = requests.post(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
+        resp = http_post(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
         try:
             body = resp.json()
         except Exception:
@@ -851,7 +853,7 @@ class AngelOneAdapter(BrokerAdapter):
                 "response": {"status": True, "data": {"orderid": mock_oid}},
             }
         url = f"{self.base_url}/rest/secure/angelbroking/order/v1/placeOrder"
-        resp = requests.post(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
+        resp = http_post(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
         return self._order_response("place", resp, payload)
 
     def place_exit_order_market(
@@ -890,7 +892,7 @@ class AngelOneAdapter(BrokerAdapter):
                 "response": {"status": True, "data": {"orderid": mock_oid}},
             }
         url = f"{self.base_url}/rest/secure/angelbroking/order/v1/placeOrder"
-        resp = requests.post(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
+        resp = http_post(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
         return self._order_response("place_market", resp, payload)
 
     def modify_exit_order_slm(
@@ -931,7 +933,7 @@ class AngelOneAdapter(BrokerAdapter):
                 "response": {"status": True, "data": {"orderid": oid}},
             }
         url = f"{self.base_url}/rest/secure/angelbroking/order/v1/modifyOrder"
-        resp = requests.post(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
+        resp = http_post(url, headers=self._headers(token), json=payload, timeout=REQUEST_TIMEOUT)
         return self._order_response("modify", resp, payload)
 
     def get_exit_product(
