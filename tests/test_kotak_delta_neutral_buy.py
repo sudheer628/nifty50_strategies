@@ -415,10 +415,11 @@ def test_allowed_weekdays_guard_and_default_config(tmp_path: Path):
         assert "allowed_weekdays" in (kdn.resolve_skip_reason(thursday_ist, cfg, redis) or "")
         assert kdn.resolve_skip_reason(friday_ist, cfg, redis) is None
 
-    # Shipped default config: Mon-Fri (Redis skips expiry/holidays), 09:30 start, paper mode, no BS fallback
+    # Shipped default config: Mon-Fri (Redis skips expiry/holidays), 09:30 start, no BS fallback.
+    # DRY_RUN is a deployment switch (true = paper, false = live), so it is not pinned here; the test
+    # test_shipped_yaml_files_agree_on_product_and_dry_run checks both YAML files agree on it.
     default_cfg = kdn.load_config()
     assert default_cfg.allowed_weekdays == (0, 1, 2, 3, 4)
     assert default_cfg.window_start_ist == "09:30"
-    assert default_cfg.dry_run is True
     assert default_cfg.allow_bs_fallback is False
     assert default_cfg.product == "MIS"

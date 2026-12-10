@@ -744,10 +744,11 @@ def test_live_exit_refuses_when_buy_and_exit_products_differ(tmp_path, monkeypat
     assert any("PRODUCT MISMATCH" in a for a in alerts)
 
 
-def test_shipped_yaml_files_agree_on_product():
+def test_shipped_yaml_files_agree_on_product_and_dry_run():
     buy = kdn.load_config()
     ex = x.load_exit_config()
     assert buy.product == ex.product == "MIS"
+    assert buy.dry_run == ex.dry_run, "flip DRY_RUN in BOTH yaml files together"
 
 
 # ---------------------------------------------------------------------------
