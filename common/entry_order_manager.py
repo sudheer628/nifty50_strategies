@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
+from common.http_client import http_delete, http_get, http_post
 from config import (
     ANGELONE_BASE_URL,
     NIFTY_LOT_SIZE,
@@ -248,7 +249,7 @@ def get_available_funds(broker: str, token: str) -> float:
 
     if broker == "upstox":
         url = f"{UPSTOX_BASE}/v2/user/get-funds-and-margin"
-        resp = requests.get(url, headers=_headers_upstox(token), timeout=10)
+        resp = http_get(url, headers=_headers_upstox(token), timeout=10)
         if resp.status_code != 200:
             raise RuntimeError(f"Upstox funds check HTTP {resp.status_code}: {resp.text[:300]}")
         body = resp.json()
@@ -260,7 +261,7 @@ def get_available_funds(broker: str, token: str) -> float:
 
     elif broker in ("angelone", "angel"):
         url = f"{ANGELONE_BASE}/rest/secure/angelbroking/user/v1/getRMS"
-        resp = requests.get(url, headers=_headers_angelone(token), timeout=10)
+        resp = http_get(url, headers=_headers_angelone(token), timeout=10)
         if resp.status_code != 200:
             raise RuntimeError(f"AngelOne RMS funds check HTTP {resp.status_code}: {resp.text[:300]}")
         body = resp.json()
@@ -421,7 +422,7 @@ def place_market_order(
             "trigger_price": 0,
             "is_amo": False,
         }
-        resp = requests.post(url, headers=_headers_upstox(token), json=payload, timeout=10)
+        resp = http_post(url, headers=_headers_upstox(token), json=payload, timeout=10)
         try:
             body = resp.json()
         except Exception:
@@ -466,7 +467,7 @@ def place_market_order(
             "stoploss": "0",
             "quantity": str(quantity),
         }
-        resp = requests.post(url, headers=_headers_angelone(token), json=payload, timeout=10)
+        resp = http_post(url, headers=_headers_angelone(token), json=payload, timeout=10)
         try:
             body = resp.json()
         except Exception:
@@ -541,7 +542,7 @@ def cancel_broker_order(
 
     if broker == "upstox":
         url = f"{UPSTOX_BASE}/v2/order/cancel"
-        resp = requests.delete(url, headers=_headers_upstox(token), params={"order_id": order_id}, timeout=10)
+        resp = http_delete(url, headers=_headers_upstox(token), params={"order_id": order_id}, timeout=10)
         try:
             body = resp.json()
         except Exception:
@@ -552,7 +553,7 @@ def cancel_broker_order(
     elif broker in ("angelone", "angel"):
         url = f"{ANGELONE_BASE}/rest/secure/angelbroking/order/v1/cancelOrder"
         payload = {"variety": variety, "orderid": str(order_id)}
-        resp = requests.post(url, headers=_headers_angelone(token), json=payload, timeout=10)
+        resp = http_post(url, headers=_headers_angelone(token), json=payload, timeout=10)
         try:
             body = resp.json()
         except Exception:
@@ -581,7 +582,7 @@ def fetch_normalized_orders(broker: str, token: str) -> List[Dict[str, Any]]:
 
     if broker == "upstox":
         url = f"{UPSTOX_BASE}/v2/order/retrieve-all"
-        resp = requests.get(url, headers=_headers_upstox(token), timeout=10)
+        resp = http_get(url, headers=_headers_upstox(token), timeout=10)
         if resp.status_code != 200:
             raise RuntimeError(f"Upstox order book HTTP {resp.status_code}: {resp.text[:300]}")
         body = resp.json()
@@ -609,7 +610,7 @@ def fetch_normalized_orders(broker: str, token: str) -> List[Dict[str, Any]]:
 
     elif broker in ("angelone", "angel"):
         url = f"{ANGELONE_BASE}/rest/secure/angelbroking/order/v1/getOrderBook"
-        resp = requests.get(url, headers=_headers_angelone(token), timeout=10)
+        resp = http_get(url, headers=_headers_angelone(token), timeout=10)
         if resp.status_code != 200:
             raise RuntimeError(f"AngelOne order book HTTP {resp.status_code}: {resp.text[:300]}")
         body = resp.json()
@@ -744,7 +745,7 @@ def fetch_broker_positions(broker: str, token: str) -> List[Dict[str, Any]]:
 
     if broker == "upstox":
         url = f"{UPSTOX_BASE}/v2/portfolio/short-term-positions"
-        resp = requests.get(url, headers=_headers_upstox(token), timeout=10)
+        resp = http_get(url, headers=_headers_upstox(token), timeout=10)
         if resp.status_code != 200:
             raise RuntimeError(f"Upstox positions HTTP {resp.status_code}: {resp.text[:300]}")
         body = resp.json()
@@ -754,7 +755,7 @@ def fetch_broker_positions(broker: str, token: str) -> List[Dict[str, Any]]:
 
     elif broker in ("angelone", "angel"):
         url = f"{ANGELONE_BASE}/rest/secure/angelbroking/order/v1/getPosition"
-        resp = requests.get(url, headers=_headers_angelone(token), timeout=10)
+        resp = http_get(url, headers=_headers_angelone(token), timeout=10)
         if resp.status_code != 200:
             raise RuntimeError(f"AngelOne positions HTTP {resp.status_code}: {resp.text[:300]}")
         body = resp.json()

@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+from common.http_client import http_get, http_post
 from common.broker_adapters import (
     BrokerAdapter,
     MOCK_TOKEN,
@@ -541,7 +542,7 @@ class KotakNeoAdapter(BrokerAdapter):
         """
         try:
             body = {"jData": json.dumps(payload)} if jdata else payload
-            resp = requests.post(url, headers=self._headers(token), data=body, timeout=REQUEST_TIMEOUT)
+            resp = http_post(url, headers=self._headers(token), data=body, timeout=REQUEST_TIMEOUT)
             _log_broker_response(action, "POST", url, resp, request_data=payload)
         except requests.exceptions.RequestException as exc:
             logger.error("Kotak %s network error; order state UNKNOWN: %s", action, exc)
@@ -582,12 +583,12 @@ class KotakNeoAdapter(BrokerAdapter):
         url = self._endpoint("/quick/user/positions", token)
         headers = self._headers(token, content_type="application/json")
         try:
-            resp = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+            resp = http_get(url, headers=headers, timeout=REQUEST_TIMEOUT)
             _log_broker_response("positions", "GET", url, resp)
             # If 404, fallback to alternative endpoint path
             if resp.status_code == 404:
                 alt_url = self._endpoint("/Orders/2.0/quick/user/positions", token)
-                resp = requests.get(alt_url, headers=headers, timeout=REQUEST_TIMEOUT)
+                resp = http_get(alt_url, headers=headers, timeout=REQUEST_TIMEOUT)
                 _log_broker_response("positions (fallback)", "GET", alt_url, resp)
         except requests.exceptions.RequestException as e:
             raise RuntimeError(f"Kotak positions network error: {e}")
@@ -682,7 +683,7 @@ class KotakNeoAdapter(BrokerAdapter):
         url = self._endpoint("/quick/user/orders", token)
         headers = self._headers(token, content_type="application/json")
         try:
-            resp = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+            resp = http_get(url, headers=headers, timeout=REQUEST_TIMEOUT)
             _log_broker_response("orders", "GET", url, resp)
         except requests.exceptions.RequestException as e:
             raise RuntimeError(f"Kotak order book network error: {e}")
@@ -818,7 +819,7 @@ class KotakNeoAdapter(BrokerAdapter):
         headers = self._headers(token, content_type="application/x-www-form-urlencoded")
         try:
             # Kotak Neo POSTs are form-encoded with a single 'jData' field, like orders and cancel.
-            resp = requests.post(
+            resp = http_post(
                 url, headers=headers, data={"jData": json.dumps(payload)}, timeout=REQUEST_TIMEOUT
             )
             _log_broker_response("limits", "POST", url, resp, request_data=payload)
@@ -853,7 +854,7 @@ class KotakNeoAdapter(BrokerAdapter):
         """Download the daily F&O instrument master and return {trading_symbol: instrument_key}."""
         url = self._endpoint(KOTAK_MASTER_PATH, token)
         try:
-            resp = requests.get(url, headers=self._headers(token, content_type="application/json"), timeout=REQUEST_TIMEOUT)
+            resp = http_get(url, headers=self._headers(token, content_type="application/json"), timeout=REQUEST_TIMEOUT)
         except requests.exceptions.RequestException as exc:
             raise RuntimeError(f"Kotak master file-paths network error: {exc}")
         if resp.status_code != 200:
@@ -932,7 +933,7 @@ class KotakNeoAdapter(BrokerAdapter):
         url = self._endpoint(f"/script-details/1.0/quotes/neosymbol/{segment}|{quote_id}/all", token)
         headers = self._headers(token, content_type="application/json")
         try:
-            resp = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+            resp = http_get(url, headers=headers, timeout=REQUEST_TIMEOUT)
             if resp.status_code != 200 or not resp.text.strip():
                 logger.debug("Kotak Quote HTTP %d: %s", resp.status_code, resp.text[:300])
                 return None
@@ -1138,7 +1139,7 @@ class KotakNeoAdapter(BrokerAdapter):
         url = self._endpoint("/quick/order/cancel", token)
         result: Dict[str, Any] = {"action": "cancel", "order_id": str(order_id)}
         try:
-            resp = requests.post(
+            resp = http_post(
                 url,
                 headers=self._headers(token),
                 data={"jData": json.dumps(payload)},
