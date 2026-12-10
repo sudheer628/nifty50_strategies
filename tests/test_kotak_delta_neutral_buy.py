@@ -419,7 +419,8 @@ def test_allowed_weekdays_guard_and_default_config(tmp_path: Path):
     # DRY_RUN is a deployment switch (true = paper, false = live), so it is not pinned here; the test
     # test_shipped_yaml_files_agree_on_product_and_dry_run checks both YAML files agree on it.
     default_cfg = kdn.load_config()
-    assert default_cfg.allowed_weekdays == (0, 1, 2, 3, 4)
+    # allowed_weekdays is a deployment choice (e.g. [4] = Friday only); only check it is a valid Mon-Fri subset
+    assert default_cfg.allowed_weekdays and set(default_cfg.allowed_weekdays) <= {0, 1, 2, 3, 4}
     assert default_cfg.window_start_ist == "09:30"
     assert default_cfg.allow_bs_fallback is False
-    assert default_cfg.product == "MIS"
+    assert default_cfg.product == "NRML"

@@ -15,7 +15,7 @@ delta_threshold: 0.02
 
 # Order execution settings
 lots: 1
-product: "MIS"                  # "MIS" = intraday, Kotak auto square-off ~15:25 (F&O) as a backstop; "NRML" = carryforward. Keep identical in the exit config.
+product: "NRML"                 # NRML = same product as scalper-pro, so a scalper-pro exit closes a KDN leg. No broker auto square-off: the 15:15 exit + 15:18/15:22 watchdog are the safety net. Keep identical in the exit config.
 limit_price_buffer_pct: 1.0     # Buffer above option ask/LTP for BUY LIMIT price
 fill_timeout_seconds: 15
 fill_poll_interval_seconds: 1.5

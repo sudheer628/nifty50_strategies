@@ -5,7 +5,7 @@
 Status: **IMPLEMENTED – ships in paper mode (`DRY_RUN: true` in both YAML files).** Written 10 Dec 2026.
 Owner: Sai · Broker: Kotak Neo · Tests: 35 new + 19 updated existing, all passing.
 
-This is a **separate daily track**. The Tuesday 5-day and Thursday 3-day tracks (Upstox), their
+This is a **separate daily track**. The Tuesday 5-day and Thursday 3-day tracks (moved from Upstox to Kotak in Dec-2026), their
 exit managers, `cycle_pl_monitor.py` and the locked `CYCLE_EXIT_ARCHITECTURE_AND_DECISION_TREE.md`
 are **not touched**.
 
@@ -20,7 +20,7 @@ are **not touched**.
 | Strikes | ITM1, nearest weekly expiry: CE = strike just below Nifty, PE = strike just above |
 | Days | Every non-expiry trading day (Redis `is_nifty_expiry_day`, `is_market_holiday`) |
 | Size | 1 lot each leg (qty from `NIFTY_LOT_SIZE`, today 65) |
-| Product | **MIS** (your choice; Kotak auto square-off ~15:25 for F&O is a backstop – see R1). Must be identical in both YAMLs. |
+| Product | **NRML** (switched from MIS on 10-Dec-2026 to match scalper-pro, so a scalper-pro exit closes a KDN leg – see R1). Must be identical in both YAMLs. |
 | SELL style | Broker SL-limit orders + a new watcher script |
 | Go-live | Live from day 1 – **after** a paper day (see section 6) |
 
@@ -118,7 +118,7 @@ full-day rehearsal for step 1 of go-live.
 | `scripts/kotak_delta_neutral_exit.py` | **new** |
 | `scripts/kotak_delta_neutral_exit_config.yaml` | **new** |
 | `scripts/kotak_delta_neutral_crontab.txt` | **new** (copy-paste cron lines, UTC) |
-| `tests/test_kotak_delta_neutral.py` | **new** (53 tests, incl. manual-sell detection, isolation tests and real Kotak order rows) |
+| `tests/test_kotak_delta_neutral.py` | **new** (61 tests, incl. Kotak market-order conversion, manual-sell detection, isolation tests and real Kotak order rows) |
 | `tests/test_kotak_delta_neutral_buy.py` | updated 8 tests to the new design; added hand-off assertions |
 
 Command line (exit script): *(none)* = run the watcher · `--once` one tick · `--status` today's saved state ·
@@ -132,7 +132,7 @@ Command line (exit script): *(none)* = run the watcher · `--once` one tick · `
 2. **Check Kotak details once** with your real account (cannot be tested offline): a stop order appears as
    `trigger_pending`; modify works on it; the order-book field names match (`average_price`, `trigger_price`).
 3. **Switch both** YAMLs to `DRY_RUN: false` on the same morning – the mismatch guard stops you using only one.
-4. Product is **MIS** in both YAMLs. Keep `DRY_RUN` and `product` identical in both files whenever you edit them.
+4. Product is **NRML** in both YAMLs. Keep `DRY_RUN` and `product` identical in both files whenever you edit them.
 5. Watch day 1 live with 1 lot; keep the `STOP` file command ready (`touch /home/ubuntu/nifty50_strategies/STOP`).
 6. Judge after a month, not a week (research: +1,438 points over 52 days; Aug and Dec were slightly negative).
 
@@ -140,9 +140,10 @@ Command line (exit script): *(none)* = run the watcher · `--once` one tick · `
 
 | # | Risk | Mitigation |
 |---|---|---|
-| R1 | **MIS auto square-off is a backstop, not the plan.** Kotak squares off F&O MIS around 15:25 (₹49–50 + GST per order), or earlier if the MTM loss cut-off is breached; the script's 15:15 exit and the watchdog are still the primary exit. If the script, VM or Kotak token fails, the broker closes the pair; Kotak stops expire at day end either way. | 15:15 exit + watchdog at 15:18 and 15:22 + Discord alerts + broker square-off. |
+| R1 | **NRML has no broker auto square-off.** If the script, VM or Kotak token fails after 15:15, the pair is carried overnight, and Kotak stops expire at day end. (MIS would add Kotak's ~15:25 square-off, but scalper-pro sells in NRML, and an NRML sell of an MIS leg opens a short instead of closing it.) | 15:15 exit + watchdog at 15:18 and 15:22 + Discord alerts. Check Discord for "Day done" every day. |
 | R2 | Live from day 1 is also the first test of real Kotak order behaviour. | Paper day first; step 2 above; 1 lot; STOP file. |
 | R3 | Live ≠ backtest: research used minute bars and bid prices; live stops trigger on ticks and fills slip. | Every fill and trigger is logged; review after 2 weeks. |
-| R4 | Same Kotak account used by other tracks (`TUESDAY_BROKER` / `THURSDAY_BROKER` set to `kotak`). The Tue/Thu exit manager, alpha FSM, 20% peak exit and `cycle_pl_monitor.py` act only on contracts of **their own cycle** (Redis `fno:kotak:enabled:*` keys / cycle DB) and sell the whole broker quantity of those contracts. With Tue/Thu on Upstox they never see KDN positions. | **Do not register KDN legs in the cycle DB or Redis** (that would make them sell KDN lots). BUY refuses if Kotak already holds either contract (B7) **or** a Tue/Thu `fno:kotak:enabled:*` key exists for the same strike/type/expiry (`SHARED_CONTRACT`). SELL sells at most its own quantity. Keep Tue/Thu on Upstox. Remaining gap: if Tue/Thu are on Kotak and buy the same contract *after* KDN, their locked scripts would also sell it; that cannot be closed without editing them. |
+| R4 | Same Kotak account used by other tracks (`TUESDAY_BROKER` / `THURSDAY_BROKER` set to `kotak`). The Tue/Thu exit manager, alpha FSM, 20% peak exit and `cycle_pl_monitor.py` act only on contracts of **their own cycle** (Redis `fno:kotak:enabled:*` keys / cycle DB) and sell the whole broker quantity of those contracts. Tue/Thu now run on Kotak (Dec-2026), so this applies. | **Do not register KDN legs in the cycle DB or Redis** (that would make them sell KDN lots). BUY refuses if Kotak already holds either contract (B7) **or** a Tue/Thu `fno:kotak:enabled:*` key exists for the same strike/type/expiry (`SHARED_CONTRACT`). SELL sells at most its own quantity. **One BUY system per day:** `LIVE_BUY_TRIGGER_TUESDAY/THURSDAY` = `false` on KDN days, KDN days limited by `allowed_weekdays`. Remaining gap only if a cycle BUY flag is left `true` on a KDN day: a cycle buying the same contract after KDN would also sell KDN's lots (cannot be closed without editing the locked scripts). |
 | R5 | Kotak session token expires mid-day. | Token re-read each cycle; alert after 3 failed refreshes; watchdog uses its own session. |
 | R6 | Only partly verified against the live Kotak API. The real 10-Dec-2026 order book confirmed `nOrdNo`, `trdSym`, `tok`, `trnsTp`, `ordSt`, `fldQty`, `avgPrc`, `qty`, `trgPrc` map correctly (a test now runs those rows through the adapter). It also showed the order type arrives in `prcTp`, which the shared adapter does not read (`order_type` is empty); the exit script now recognises stops by `prcTp`/trigger instead. Not yet seen live: a stop's `trigger pending` status, and modify. | Step 2 of the checklist: place one small stop by hand, fetch the order book, confirm `ordSt` reads `trigger pending` and `prcTp` reads `SL`. |
+| R7 | Kotak converts API market orders into limits a band below LTP (SEBI: no market orders for retail algos); a fast fall can leave a KDN exit unfilled. Modify is the least-proven call. | Unfilled exit order cancelled and re-sent after 10 s (`exit_requote_s`). Trail falls back to cancel + re-place after 2 failed modifies. Modify keeps the order total at 65 after a partial fill and only touches a waiting stop. |

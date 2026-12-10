@@ -90,7 +90,8 @@ class ExitConfig:
     max_step_failures: int = 3
     position_check_s: float = 10.0
     manual_cancel_grace_s: float = 60.0
-    product: str = "MIS"
+    exit_requote_s: float = 10.0
+    product: str = "NRML"
     dry_run: bool = True
     paper_sl_limit_buffer_pct: float = 2.0
     kill_switch_file: str = "STOP"
@@ -141,6 +142,7 @@ def load_exit_config(path: Path | None = None) -> ExitConfig:
         max_step_failures=int(raw.get("max_step_failures", d.max_step_failures)),
         position_check_s=f("position_check_s", d.position_check_s),
         manual_cancel_grace_s=f("manual_cancel_grace_s", d.manual_cancel_grace_s),
+        exit_requote_s=f("exit_requote_s", d.exit_requote_s),
         product=product,
         dry_run=dry,
         paper_sl_limit_buffer_pct=f("paper_sl_limit_buffer_pct", d.paper_sl_limit_buffer_pct),
@@ -190,6 +192,10 @@ class Leg:
     unknown_ticks: int = 0
     short_checks: int = 0          # consecutive position reads showing less than we bought
     sl_lost_at: float | None = None  # when a stop was cancelled outside the script (grace before re-placing)
+    exit_sent_at: float | None = None  # when the current exit order was sent (re-quote if it sits unfilled)
+    modify_fails: int = 0          # consecutive failed stop modifies (2+ -> cancel and re-place instead)
+    self_cancel_oid: str | None = None  # a stop WE cancelled to re-place it (no manual-cancel grace)
+    pending_trigger: float | None = None  # trigger for that re-placement
 
 
 @dataclass
@@ -246,6 +252,11 @@ class ExitBroker:
     def avg_buy_price(self, leg: Leg) -> float | None:
         return None
 
+    def pending_foreign_sell_qty(self, leg: Leg, exclude: set[str]) -> int:
+        """Unfilled quantity of active non-stop SELL orders on this leg that are not ours (e.g. a scalper-pro
+        EXIT MKT, which Kotak turns into a limit order that can sit open). Default: none."""
+        return 0
+
     def find_open_sl(self, leg: Leg, qty: int, trigger: float) -> str | None:
         return None
 
@@ -260,6 +271,8 @@ class PaperBroker(ExitBroker):
         self.positions: dict[str, int] = {}
         self._seq = 0
         self.log: list[tuple[str, str]] = []
+        self.market_fills = True  # False simulates a converted market order whose limit is not reached
+        self.foreign_sells: dict[str, int] = {}  # test hook: someone else's open SELL qty per symbol
 
     # -- setup / persistence
     def open_position(self, leg: Leg, qty: int) -> None:
@@ -293,6 +306,11 @@ class PaperBroker(ExitBroker):
     # -- ExitBroker
     def refresh(self) -> None:
         for oid, o in self.orders.items():
+            if o["kind"] == "MKT" and o["status"] == S_OPEN and self.market_fills:
+                px = self.price_fn(self._leg_from(o["leg"]))
+                if px is not None:
+                    self._fill(o, px)
+                continue
             if o["kind"] != "SL" or o["status"] not in (S_TRIG, S_OPEN):
                 continue
             px = self.price_fn(self._leg_from(o["leg"]))
@@ -357,13 +375,17 @@ class PaperBroker(ExitBroker):
         sell = min(qty, have)
         self.orders[oid] = {
             "id": oid, "kind": "MKT", "leg": self._leg_info(leg), "qty": sell, "trigger": 0.0,
-            "limit": 0.0, "status": S_COMPLETE, "filled_qty": sell, "avg": px,
+            "limit": 0.0, "status": S_OPEN, "filled_qty": 0, "avg": 0.0,
         }
-        self.positions[leg.symbol] = have - sell
+        if self.market_fills:
+            self._fill(self.orders[oid], px)
         return oid
 
     def net_qty(self, leg: Leg) -> int | None:
         return self.positions.get(leg.symbol, 0)
+
+    def pending_foreign_sell_qty(self, leg: Leg, exclude: set[str]) -> int:
+        return int(self.foreign_sells.get(leg.symbol, 0))
 
     def find_open_sl(self, leg: Leg, qty: int, trigger: float) -> str | None:
         for oid, o in self.orders.items():
@@ -455,8 +477,17 @@ class KotakBroker(ExitBroker):
 
     def modify_sl(self, leg: Leg, order_id: str, qty: int, trigger: float) -> None:
         row = dict(self._orders.get(order_id) or {"order_id": order_id})
+        # Kotak's modify `qt` is the TOTAL order quantity and the shared adapter sends filled + target_qty,
+        # so pass only the unfilled part: the order total stays at `qty` (65) even after a partial fill.
+        try:
+            filled = int(float(row.get("filled_quantity") or 0))
+        except (TypeError, ValueError):
+            filled = 0
+        remaining = max(0, int(qty) - filled)
+        if remaining <= 0:
+            raise BrokerError("modify_sl: stop already fully filled")
         self._locked(
-            lambda: self.adapter.modify_exit_order_slm(self._tok(), row, qty, trigger, tag="KDN-SL"),
+            lambda: self.adapter.modify_exit_order_slm(self._tok(), row, remaining, trigger, tag="KDN-SL"),
             "modify_sl",
         )
 
@@ -484,12 +515,17 @@ class KotakBroker(ExitBroker):
 
         return fetch_broker_positions("kotak", self._tok())
 
+    def _ours(self, p: dict[str, Any], leg: Leg) -> bool:
+        """A position row for this leg in OUR product. Kotak keeps MIS and NRML as separate rows: a sell in the
+        other product opens a short in that product instead of closing ours, so only our product's rows count."""
+        sym = str(p.get("tradingsymbol") or p.get("trading_symbol") or "").upper()
+        prod = str(p.get("product") or p.get("producttype") or self.product).upper()
+        return sym == leg.symbol.upper() and prod == self.product.upper()
+
     def _net_from_positions(self, leg: Leg) -> int:
-        for p in self._positions():
-            sym = str(p.get("tradingsymbol") or p.get("trading_symbol") or "").upper()
-            if sym == leg.symbol.upper():
-                return int(float(p.get("net_quantity") or p.get("quantity") or 0))
-        return 0
+        return sum(
+            int(float(p.get("net_quantity") or p.get("quantity") or 0)) for p in self._positions() if self._ours(p, leg)
+        )
 
     def net_qty(self, leg: Leg) -> int | None:
         try:
@@ -500,13 +536,27 @@ class KotakBroker(ExitBroker):
     def avg_buy_price(self, leg: Leg) -> float | None:
         try:
             for p in self._positions():
-                sym = str(p.get("tradingsymbol") or p.get("trading_symbol") or "").upper()
-                if sym == leg.symbol.upper():
+                if self._ours(p, leg):
                     val = float(p.get("buy_price") or p.get("average_price") or 0.0)
                     return val if val > 0 else None
         except Exception:
             return None
         return None
+
+    def pending_foreign_sell_qty(self, leg: Leg, exclude: set[str]) -> int:
+        total = 0
+        for oid, r in self._orders.items():
+            if oid in exclude:
+                continue
+            if (
+                str(r.get("trading_symbol") or "").upper() == leg.symbol.upper()
+                and str(r.get("transaction_type") or "").upper() == "SELL"
+                and str(r.get("status") or "") in S_ACTIVE
+                and not _is_stop_row(r)
+                and str(r.get("product") or self.product).upper() == self.product.upper()
+            ):
+                total += max(0, int(float(r.get("quantity") or 0)) - int(float(r.get("filled_quantity") or 0)))
+        return total
 
     def market_sell(self, leg: Leg, qty: int, tag: str) -> str | None:
         from common.unified_strategy_store import broker_execution_lock
@@ -925,6 +975,11 @@ class ExitEngine:
         leg.unknown_ticks = 0
         if o.status == S_COMPLETE:
             self._finish_leg(leg, o.avg_price or leg.sl_trigger, "SL")
+        elif o.status in S_CANCELLED and leg.self_cancel_oid == leg.sl_oid:
+            self._event("SL_SELF_CANCELLED", leg.sl_oid, leg.pending_trigger, f"{leg.side} re-placing at new level")
+            leg.sl_oid, leg.self_cancel_oid = None, None
+            if leg.pending_trigger is not None:
+                leg.sl_trigger, leg.pending_trigger = round_tick(leg.pending_trigger), None
         elif o.status in S_CANCELLED:
             grace = int(self.cfg.manual_cancel_grace_s)
             self._event("SL_LOST", leg.sl_oid, None, f"{leg.side} SL is {o.status}; re-placing in {grace}s unless sold")
@@ -960,6 +1015,16 @@ class ExitEngine:
                 leg.sl_lost_at = None
                 self._begin_leg_close(leg, "EXTERNAL_EXIT")  # sells only a remainder, if any
                 return
+            foreign = self._foreign_selling(leg)
+            if held is not None and held > 0 and foreign >= held:
+                # e.g. scalper-pro cancelled our stop and its EXIT (a converted limit) is still working:
+                # do not re-place the stop and do not sell again. The 15:18/15:22 watchdog stays as a backstop.
+                px_now = self._px(leg)
+                self._event("EXTERNAL_EXIT", None, px_now, f"{leg.side} outside SELL order working for {foreign} of {held}")
+                self._alert("Leg being sold outside the script", f"{leg.side} {leg.symbol}: an outside SELL for {foreign} is working; standing down.", 0xE67E22)
+                leg.sl_lost_at = None
+                self._finish_leg(leg, px_now, "EXTERNAL_EXIT")
+                return
             px = self._px(leg)
             if px is not None and px <= trigger:
                 leg.sl_lost_at = None
@@ -989,6 +1054,13 @@ class ExitEngine:
             self._event("SL_PLACE_FAILED", None, trigger, f"{leg.side} try {leg.fails}: {exc}")
             if leg.fails >= self.cfg.max_step_failures:
                 self._begin_leg_close(leg, "SL_REPLACE_FAILED")
+
+    def _foreign_selling(self, leg: Leg) -> int:
+        ours = {o for o in (leg.sl_oid, leg.exit_oid, leg.self_cancel_oid) if o}
+        try:
+            return int(self.broker.pending_foreign_sell_qty(leg, ours))
+        except Exception:
+            return 0
 
     def _check_external_exit(self) -> None:
         """Detect a leg sold outside this script (scalper-pro / app / broker square-off).
@@ -1137,11 +1209,29 @@ class ExitEngine:
             return
         if step < self.cfg.modify_urgent_step_pts and elapsed < self.cfg.modify_min_interval_s:
             return
+        o = self.broker.order(kept.sl_oid)
+        if o is None or o.status != S_TRIG:
+            return  # only a waiting stop is moved; a triggered/unknown one is handled by _watch_sl
+        if kept.self_cancel_oid:
+            return  # a cancel-and-replace is already in progress
+        if kept.modify_fails >= 2:
+            # modify keeps failing on this account: cancel and re-place at the new level instead
+            kept.self_cancel_oid, kept.pending_trigger = kept.sl_oid, desired
+            ok = self.broker.cancel(kept.sl_oid)
+            self._event("TRAIL_REPLACE", kept.sl_oid, desired, f"modify unavailable; cancel ok={ok}")
+            if not ok:
+                kept.self_cancel_oid, kept.pending_trigger = None, None
+            self.last_modify_ts = self.now_fn().timestamp()
+            return
         try:
             self.broker.modify_sl(kept, kept.sl_oid, kept.qty, desired)
         except BrokerError as exc:
-            self._event("TRAIL_MODIFY_FAILED", kept.sl_oid, desired, str(exc))
+            kept.modify_fails += 1
+            self._event("TRAIL_MODIFY_FAILED", kept.sl_oid, desired, f"try {kept.modify_fails}: {exc}")
+            if kept.modify_fails == 2:
+                self._alert("Stop modify failing", f"{kept.side} {kept.symbol}: switching to cancel + re-place for trailing.", 0xE67E22)
             return
+        kept.modify_fails = 0
         kept.sl_trigger = desired
         self.last_modify_ts = self.now_fn().timestamp()
         self._event("TRAIL_MOVED", kept.sl_oid, desired, f"best {self.best_price:.2f}")
@@ -1173,11 +1263,20 @@ class ExitEngine:
         # 1. exit order already placed: wait for confirmation
         if leg.exit_oid:
             o = self.broker.order(leg.exit_oid)
+            now_ts = self.now_fn().timestamp()
             if o and o.status == S_COMPLETE:
                 self._finish_leg(leg, o.avg_price or self._px(leg), reason)
             elif o and o.status in S_CANCELLED:
                 self._event("EXIT_ORDER_FAILED", leg.exit_oid, None, f"{leg.side} {o.status}; retrying")
-                leg.exit_oid = None
+                leg.exit_oid, leg.exit_sent_at = None, None
+            elif (
+                o and o.status in S_ACTIVE and leg.exit_sent_at is not None
+                and now_ts - leg.exit_sent_at >= self.cfg.exit_requote_s
+            ):
+                # Kotak turns API market orders into limits ~2% below LTP; in a fast fall that limit can sit unfilled.
+                ok = self.broker.cancel(leg.exit_oid)
+                self._event("EXIT_REQUOTE", leg.exit_oid, self._px(leg), f"{leg.side} unfilled {self.cfg.exit_requote_s:.0f}s; cancel ok={ok}")
+                leg.exit_sent_at = now_ts  # next tick sees it cancelled and re-sends at a fresh price
             return
         # 2. the stop must be gone first, otherwise we could end up short
         if leg.sl_oid:
@@ -1195,7 +1294,17 @@ class ExitEngine:
                 return
         # 3. market sell whatever is still held
         held = self.broker.net_qty(leg)
-        qty = leg.qty if held is None else min(leg.qty, held)  # never sell more than this track bought
+        foreign = self._foreign_selling(leg)
+        if held is None:
+            qty = leg.qty
+        else:
+            qty = min(leg.qty, held - foreign)  # never more than we bought, nor what an outside SELL is already selling
+            if qty <= 0:
+                outside = foreign > 0 and held > 0
+                if outside:
+                    self._event("EXTERNAL_EXIT", None, self._px(leg), f"{leg.side} outside SELL working for {foreign}; not selling")
+                self._finish_leg(leg, self._px(leg), "EXTERNAL_EXIT" if outside else (reason if reason != "CLOSE" else "ALREADY_FLAT"))
+                return
         try:
             oid = self.broker.market_sell(leg, qty, "KDN-EXIT")
         except BrokerError as exc:
@@ -1207,7 +1316,7 @@ class ExitEngine:
         if oid is None:
             self._finish_leg(leg, self._px(leg), reason if reason != "CLOSE" else "ALREADY_FLAT")
             return
-        leg.exit_oid = oid
+        leg.exit_oid, leg.exit_sent_at = oid, self.now_fn().timestamp()
         self._event("MARKET_SELL", oid, None, f"{leg.side} qty={qty} ({reason})")
         o = self.broker.order(oid)
         if o and o.status == S_COMPLETE:
@@ -1429,12 +1538,18 @@ def flatten_only(cfg: ExitConfig, now_fn: Callable[[], datetime] | None = None) 
                 broker.cancel(oid)
         time.sleep(3.0)
         failed = []
+        held: dict[str, int] = {}
+        tokens: dict[str, str] = {}
         for p in broker._positions():
             sym = str(p.get("tradingsymbol") or p.get("trading_symbol") or "").upper()
-            net = int(float(p.get("net_quantity") or 0))
-            if sym in symbols and net > 0:
-                sell_qty = min(net, ledger_qty)  # at most what this track bought
-                leg = Leg("CE" if sym.endswith("CE") else "PE", sym, str(p.get("instrument_token") or ""), 0, sell_qty)
+            prod = str(p.get("product") or p.get("producttype") or cfg.product).upper()
+            if sym in symbols and prod == cfg.product.upper():  # only rows in our product
+                held[sym] = held.get(sym, 0) + int(float(p.get("net_quantity") or 0))
+                tokens.setdefault(sym, str(p.get("instrument_token") or ""))
+        for sym, net in sorted(held.items()):
+            if net > 0:
+                sell_qty = min(net, ledger_qty)  # at most what this track bought, once per symbol
+                leg = Leg("CE" if sym.endswith("CE") else "PE", sym, tokens[sym], 0, sell_qty)
                 try:
                     oid = broker.market_sell(leg, sell_qty, "KDN-WATCHDOG")
                     log.warning("flatten-only: sold %s qty=%d (%s)", sym, sell_qty, oid)

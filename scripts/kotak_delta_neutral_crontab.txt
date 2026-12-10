@@ -15,7 +15,7 @@
 # restart insurance for the SELL watcher (09:30-15:25 IST); exits immediately if today is already DONE
 */5 4-9 * * 1-5 cd /home/ubuntu/nifty50_strategies && .venv/bin/python scripts/kotak_delta_neutral_exit.py >> /home/ubuntu/logs/kdn_exit_cron_$(date +\%F).log 2>&1
 
-# --- WATCHDOG (runs before Kotak's MIS auto square-off at ~15:25 IST, which charges a fee per order)
+# --- WATCHDOG (important with NRML: nothing at the broker squares off for you)
 # 15:18 IST and 15:22 IST: cancel any open KDN stop and sell any quantity still open, with a Discord alert if it had to act
 48 9 * * 1-5   cd /home/ubuntu/nifty50_strategies && .venv/bin/python scripts/kotak_delta_neutral_exit.py --flatten-only >> /home/ubuntu/logs/kdn_watchdog_$(date +\%F).log 2>&1
 52 9 * * 1-5   cd /home/ubuntu/nifty50_strategies && .venv/bin/python scripts/kotak_delta_neutral_exit.py --flatten-only >> /home/ubuntu/logs/kdn_watchdog_$(date +\%F).log 2>&1

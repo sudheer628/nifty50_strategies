@@ -14,7 +14,7 @@ Design notes and risk list: `docs/INTRADAY_DELTA_NEUTRAL_PLAN.md`. Companion not
   - When one leg's stop fills, the other leg's stop moves to **30 below its price at that moment**.
   - Once that leg is **+60** above that price, the stop **trails 40 below the best price**. The trail only moves up.
   - Anything still open is sold at **15:15**.
-- Product is **MIS**. Kotak's own MIS square-off (~15:25) is only a backstop.
+- Product is **NRML** (same as scalper-pro). Nothing at the broker squares off NRML, so the 15:15 exit and the 15:18/15:22 watchdog are the safety net.
 - Both scripts run from cron on the Ubuntu VM. All state lives in `/home/ubuntu/sqlite/strategies/kotak_delta_neutral.db`.
 
 ---
@@ -28,13 +28,13 @@ Design notes and risk list: `docs/INTRADAY_DELTA_NEUTRAL_PLAN.md`. Companion not
 | `scripts/kotak_delta_neutral_exit.py` | SELL (exit) script + watchdog (`--status` prints today's saved state; `null` = nothing saved yet) |
 | `scripts/kotak_delta_neutral_exit_config.yaml` | SELL settings |
 | `scripts/kotak_delta_neutral_crontab.txt` | The 6 cron lines (UTC) |
-| `tests/test_kotak_delta_neutral.py`, `tests/test_kotak_delta_neutral_buy.py`, `tests/test_itm1_strikes.py` | 72 tests, no broker/network needed |
+| `tests/test_kotak_delta_neutral.py`, `tests/test_kotak_delta_neutral_buy.py`, `tests/test_itm1_strikes.py` | 80 tests, no broker/network needed |
 | `/home/ubuntu/sqlite/strategies/kotak_delta_neutral.db` | Ledger (`daily_entries`), SELL state (`kdn_exit_state`) and event log (`kdn_exit_events`) |
 | `/home/ubuntu/logs/kdn_*_<date>.log`, `kotak_delta_neutral_exit_<date>.log` | Daily logs |
 
 **Two settings must always match in both YAML files:**
 - `DRY_RUN`: `true` = paper, `false` = live.
-- `product`: `MIS`.
+- `product`: `NRML`.
 
 A test fails if `DRY_RUN` differs between the two files. The live SELL script refuses to start (Discord alert) if `product` differs.
 
@@ -50,8 +50,7 @@ A test fails if `DRY_RUN` differs between the two files. The live SELL script re
 | right after the fill | SELL places a −8 **SL-limit** stop on each leg ("trigger pending" in Kotak) and posts a "Protected" alert on Discord |
 | during the day | Stops, cut, trail – see section 5 |
 | 15:15 | Time exit: cancel stops, then sell what is left at market |
-| 15:18, 15:22 | Watchdog: if anything KDN-owned is still open, cancel its stops and sell it (with an alert) |
-| ~15:25 | Kotak's MIS auto square-off (backstop only; Kotak charges about ₹49 + GST per order) |
+| 15:18, 15:22 | Watchdog: if anything KDN-owned is still open, cancel its stops and sell it (with an alert). With NRML this is the last line of defence: nothing at the broker closes the pair for you |
 
 Cron also restarts both scripts every 5 minutes, as insurance. A restart is harmless:
 - **BUY:** the flock lock skips the new start if the BUY script is already running. If today's entry is already done, the restarted script exits at once.
@@ -109,6 +108,10 @@ Cron also restarts both scripts every 5 minutes, as insurance. A restart is harm
 | `EXTERNAL_EXIT` | You (or Kotak) sold the leg outside the script; see section 7 |
 | `STOP_LOST_BELOW_MARKET` | Stop was missing and price was already at or below its level, so the leg was sold at market |
 
+**About "market" sells:** SEBI does not allow market orders for retail algo trading, so Kotak converts every API market order into a **limit order a band below LTP**: 2% for premiums of ₹100–500, 3% for ₹10–100, 1% above ₹500. The order book then shows it as `L`, not `MKT`; your scalper-pro "EXIT MKT" orders look the same. In a fast fall that limit can sit unfilled, so if a KDN exit order is still open after **10 s** (`exit_requote_s`), the script cancels it and sends a new one at the fresh price (`EXIT_REQUOTE`). The new order is re-sized from the broker position, so it never over-sells.
+
+**About modifying stops:** Kotak's modify takes the order's **total** quantity. KDN always keeps that at 65, even after a partial fill, and only moves a stop that is still waiting ("trigger pending"). Modify is the part of the API least proven on this account. If two trail modifies fail in a row, KDN switches to **cancel + re-place** at the new level for the rest of that leg (`TRAIL_REPLACE`, with a Discord alert). Its own cancel does not start the 60-second manual-cancel wait. (The cut step already falls back to cancel + place on its own.)
+
 **About the stops:** Kotak rejects SL-M orders on options, so stops are **SL-limit**. The limit is 2% below the trigger (`KOTAK_STOP_LIMIT_BUFFER_PCT`); for example, a 212 trigger gets a limit of about 207.75. In a very fast fall the limit can be skipped over. The 10-second "triggered but unfilled" rule covers that case.
 
 ---
@@ -137,6 +140,8 @@ Cron also restarts both scripts every 5 minutes, as insurance. A restart is harm
 - BUY and SELL YAMLs disagree on `product` (`PRODUCT MISMATCH`).
 
 **Other safety behaviour**
+- KDN counts and sells only position rows in **its own product (NRML)**. A row in another product on the same symbol (e.g. a manual MIS order) is never counted or sold.
+- KDN never sells quantity that an **outside SELL order** (e.g. a scalper-pro exit, which Kotak turns into a limit order that can sit open) is already selling, and never re-places a stop while such an order covers the leg.
 - Every place, modify, cancel and sell runs under `broker_execution_lock("kotak")`, shared with the other Kotak tools in this repo.
 - Repeated order failures (3) on a step: that leg is sold at market, with an alert.
 - Lost broker data: alerts after 3 and 10 failed refreshes. Stop, cut and trail steps pause while the order book is unavailable. An exit already in progress, the 15:15 time exit and the STOP file still go ahead.
@@ -153,21 +158,32 @@ touch /home/ubuntu/nifty50_strategies/STOP
 - The BUY script will not enter while the file exists.
 - **Delete the file afterwards** (`rm /home/ubuntu/nifty50_strategies/STOP`), or tomorrow will be skipped too.
 
-**Sell one leg yourself (scalper-pro / Kotak app)**
-0. *(scalper-pro only)* KDN legs are not in scalper-pro's ledger, so first **import the leg** from scalper-pro's broker preview. It is adopted as `BROKER_SYNC` with Auto EOD off, so scalper-pro's 15:00 square-off still ignores it. Don't arm a scalper-pro stop or target on it.
-1. Kotak blocks the sell while the KDN stop holds the quantity, so **cancel that leg's KDN stop first**.
-2. The SELL script sees the cancel and **waits 60 s** instead of putting the stop back (`manual_cancel_grace_s`). Discord shows "SL order cancelled".
-3. **Sell the leg within 60 s.** The script sees the quantity is gone, logs `EXTERNAL_EXIT` and stops managing that leg. It never sells it itself.
-4. The other leg continues under the normal rule (stop to price − 30, then trail).
+**Sell one leg yourself (scalper-pro or the Kotak app)**
+
+KDN and scalper-pro both use **NRML**, so an exit from either closes the KDN leg. Kotak keeps MIS and NRML as separate positions, so an exit in **MIS** would open a short instead of closing the leg. If you ever change scalper-pro's `PRODUCT` setting, keep it NRML.
+
+*From scalper-pro (one click):*
+1. **Import the leg** from scalper-pro's broker preview. It is adopted as `BROKER_SYNC` with Auto EOD off, so scalper-pro's 15:00 square-off still ignores it. Don't arm a scalper-pro stop, target or conditional sell on it.
+2. Press **EXIT MKT**. For imported positions scalper-pro first finds KDN's stop in the order book, **cancels it, waits for Kotak's confirmation**, then sends the exit. It refuses (sends nothing) if it can't confirm the cancel, or if the stop doesn't match the position (bigger, or another product).
+3. KDN sees its stop cancelled and an **outside SELL working** on the leg, or the quantity gone. It logs `EXTERNAL_EXIT` and stops managing that leg. It does **not** put the stop back and does **not** sell again, even while the portal's exit (a limit ~2% below LTP) is still filling.
+
+*From the Kotak app (manual):*
+1. **Cancel that leg's KDN stop** (Kotak blocks the sell while the stop holds the quantity).
+2. KDN **waits 60 s** instead of putting the stop back (`manual_cancel_grace_s`). Discord shows "SL order cancelled".
+3. **Within 60 s, exit the leg** from the Positions screen. KDN sees it and stands down as above.
+
+*Either way*, the other leg continues under the normal rule (stop to price − 30, then trail).
 
 | If… | Then… |
 |---|---|
-| you don't sell within 60 s | the stop is put back at the same level (Discord: "Stop re-placed") |
-| price falls to the stop level during the 60 s | the script sells that leg at market |
-| you sell only part (e.g. 25 of 65) | the script sells the remainder after cancelling the stop |
-| you sell without cancelling the stop (if Kotak ever allows it) | within ~20 s (two readings 10 s apart) the script sees the lower quantity, cancels the stop and stands down |
+| the stop is cancelled but no sell appears within 60 s | KDN puts the stop back at the same level (Discord: "Stop re-placed") |
+| price falls to the stop level during those 60 s | KDN sells that leg at market |
+| you sell only part (e.g. 25 of 65) | KDN sells the remainder after cancelling the stop |
+| you sell without cancelling the stop (if Kotak ever allows it) | within ~20 s (two readings 10 s apart) KDN sees the lower quantity, cancels the stop and stands down |
+| you cancel the portal's exit after KDN stood down | KDN does not take the leg back; the 15:18/15:22 watchdog still sells it |
+| KDN later exits a leg you had imported | scalper-pro's row is out of date: use **Clear from portal** (no broker calls) |
 
-Limit: avoid cancelling a stop in the ~2 seconds right after the first leg exits, while the script is moving the other stop (state CUT).
+Limit: avoid exiting a leg in the ~2 seconds right after the other leg exits, while KDN is moving the remaining stop (state CUT).
 
 **Sell both legs yourself:** use the `STOP` file instead. It's one step and leaves nothing behind.
 
@@ -179,14 +195,15 @@ Limit: avoid cancelling a stop in the ~2 seconds right after the first leg exits
 
 ## 8. Other tools on the same account – no conflict
 
-**scalper-pro** (portal) only manages positions in its own ledger. Its 15:00 IST auto square-off, 15:10 cron fallback, Square-off ALL, protective stops and VM target/trail never touch KDN legs unless you import a leg and arm something on it yourself (don't). See `scalper-pro/KDN_AUTOMATION_NOTES.md`. The two programs share no lock; they stay safe by keeping out of each other's positions.
+**scalper-pro** (portal) only manages positions in its own ledger. Its 15:00 IST auto square-off, 15:10 cron fallback, Square-off ALL, protective stops and VM target/trail never touch KDN legs unless you import a leg yourself. Importing a leg to **exit** it is fine (both use NRML; see section 7). Don't arm a scalper-pro stop, target or conditional sell on a KDN leg, and don't buy that day's KDN contracts in scalper-pro: both would share one NRML position. See `scalper-pro/KDN_AUTOMATION_NOTES.md`. The two programs share no lock; they stay safe by keeping out of each other's positions.
 
 ### Other scripts in this repo
 
-The Tue/Thu exit managers, alpha FSM, 20% peak exit and `cycle_pl_monitor.py` only act on contracts **of their own cycle**: Redis `fno:{broker}:enabled:*` keys and cycle-DB legs. With Tue/Thu on **Upstox** (the default), they never see KDN's Kotak positions.
+The Tue/Thu exit managers, alpha FSM, 20% peak exit and `cycle_pl_monitor.py` only act on contracts **of their own cycle**: Redis `fno:{broker}:enabled:*` keys and cycle-DB legs. Since Dec-2026 the Tue/Thu cycles also trade on **Kotak** (same account, NRML), so they *see* KDN's positions in the portfolio but only act on their own contracts.
 
 - **Never register KDN legs in the cycle DB or in Redis enabled keys.** That would make those scripts manage and sell KDN lots, which is exactly the duplicate SELL to avoid.
-- **Keep `TUESDAY_BROKER` / `THURSDAY_BROKER` on Upstox.** If Tue/Thu ever move to Kotak and buy the same contract *after* KDN, their locked scripts would also sell it. BUY's `SHARED_CONTRACT` check only covers the case where they hold it first.
+- **One BUY system per day.** Keep `LIVE_BUY_TRIGGER_TUESDAY` / `LIVE_BUY_TRIGGER_THURSDAY` = `false` on any day KDN trades (with the flag off, the cycle scripts only record a paper entry; `LIVE_EXIT_TRIGGER_*` keeps managing cycles already open). Limit KDN's days with `allowed_weekdays` in the BUY YAML (e.g. `[4]` = Friday only).
+- **Why it matters:** if a cycle bought the same contract *after* KDN, its locked exit scripts would also sell KDN's lots. KDN protects the other direction itself: it refuses to buy if Kotak already holds either contract (`POSITION_ALREADY_OPEN`) or a cycle is authorised for it (`SHARED_CONTRACT`). An open cycle leg on one of KDN's strikes therefore means **no KDN trade that day**, by design.
 
 ---
 
@@ -225,6 +242,7 @@ Other commands for the SELL script:
 | `unfilled_sl_market_after_s` | 10 | Triggered-but-unfilled stop goes to market after this |
 | `position_check_s` | 10 | How often broker quantity is compared with KDN's |
 | `manual_cancel_grace_s` | 60 | Wait before re-placing a stop you cancelled |
+| `exit_requote_s` | 10 | A converted market exit still unfilled after this is cancelled and re-sent |
 
 Change values in both the YAML and, if behaviour changes, the tests. Judge the strategy over a month, not a week: the research made +1,438 points over 52 days, and August and December were slightly negative.
 
@@ -233,5 +251,6 @@ Change values in both the YAML and, if behaviour changes, the tests. Judge the s
 ## 11. Known limits
 
 - First live use of Kotak stop **placement and modify** from this repo is 11-Dec-2026. Order-book parsing was checked on real data; stop status ("trigger pending") and modify were not.
+- The place, cancel and modify request formats match scalper-pro's working code field for field (`/quick/order/rule/ms/place` jData, `/quick/order/cancel` jData, `/quick/order/vr/modify` plain form with `os`). Both now send `pc = NRML`. The one header difference: scalper-pro labels its modify request JSON while sending a form body; this repo labels it as a form.
 - Research used minute bars and bid prices. Live stops trigger on ticks and fills can slip.
 - Paper mode prices come from the signals DB (bid, falling back to LTP), not live quotes.

@@ -738,6 +738,7 @@ class _FakeKotak:
             {"tradingsymbol": "N25950CE", "net_quantity": 130, "instrument_token": "1"},
             {"tradingsymbol": "N26000PE", "net_quantity": 65, "instrument_token": "2"},
             {"tradingsymbol": "N24000CE", "net_quantity": 65, "instrument_token": "3"},
+            {"tradingsymbol": "N26000PE", "net_quantity": 65, "instrument_token": "2", "product": "MIS"},   # other product: not ours
         ]
 
     def market_sell(self, leg, qty, tag):
@@ -769,9 +770,9 @@ def test_watchdog_refuses_when_ledger_quantity_is_missing(tmp_path, monkeypatch)
 def test_live_exit_refuses_when_buy_and_exit_products_differ(tmp_path, monkeypatch):
     alerts = []
     monkeypatch.setattr(kdn, "send_discord_alert", lambda title, *a, **k: alerts.append(title) or True)
-    monkeypatch.setattr(x, "_buy_config_product", lambda: "NRML")
+    monkeypatch.setattr(x, "_buy_config_product", lambda: "MIS")
     now = datetime(2026, 12, 11, 9, 40, 0, tzinfo=IST)
-    cfg = x.ExitConfig(dry_run=False, product="MIS", state_db_path=str(tmp_path / "s.db"), log_dir=str(tmp_path / "logs"))
+    cfg = x.ExitConfig(dry_run=False, product="NRML", state_db_path=str(tmp_path / "s.db"), log_dir=str(tmp_path / "logs"))
     assert x.run(cfg, once=True, now_fn=lambda: now, sleep_fn=lambda s: None) == 3
     assert any("PRODUCT MISMATCH" in a for a in alerts)
 
@@ -779,7 +780,7 @@ def test_live_exit_refuses_when_buy_and_exit_products_differ(tmp_path, monkeypat
 def test_shipped_yaml_files_agree_on_product_and_dry_run():
     buy = kdn.load_config()
     ex = x.load_exit_config()
-    assert buy.product == ex.product == "MIS"
+    assert buy.product == ex.product == "NRML"
     assert buy.dry_run == ex.dry_run, "flip DRY_RUN in BOTH yaml files together"
 
 
@@ -905,3 +906,126 @@ def test_one_odd_position_reading_does_nothing(tmp_path):
     r.broker.positions["N25950CE"] = 65                           # ...then reads correctly
     r.step(n=15)
     assert r.ce.state == x.LEG_OPEN and not r.ce.closing and r.engine.state == x.HOLD_BOTH
+
+
+# ---------------------------------------------------------------------------
+# Kotak specifics found by comparing with scalper-pro and Kotak's API rules
+# ---------------------------------------------------------------------------
+def test_unfilled_converted_market_exit_is_requoted(tmp_path):
+    """Kotak turns API market orders into limits ~2% below LTP. If that limit sits unfilled, cancel and re-send."""
+    r = Rig(tmp_path, start=datetime(2026, 12, 11, 15, 14, 55, tzinfo=IST))
+    r.step(n=2)
+    r.broker.market_fills = False                             # nobody buys at our limit
+    r.step(n=4)                                               # 15:15 -> exits sent, stay open
+    open_exits = [o for o in r.broker.orders.values() if o["kind"] == "MKT" and o["status"] == "open"]
+    assert len(open_exits) == 2 and r.engine.state == x.CLOSING
+    r.step(n=6)                                               # > 10 s unfilled -> cancelled, re-sent
+    assert any(e for e in r.store._conn().execute("SELECT action FROM kdn_exit_events WHERE action='EXIT_REQUOTE'"))
+    r.broker.market_fills = True                              # liquidity returns
+    r.step(n=4)
+    assert r.engine.state == x.DONE
+    assert sold_qty(r.broker, "N25950CE") == 65 and sold_qty(r.broker, "N26000PE") == 65   # never over-sold
+    assert r.broker.positions == {"N25950CE": 0, "N26000PE": 0}
+
+
+def test_trail_switches_to_cancel_and_replace_when_modify_keeps_failing(tmp_path):
+    r = Rig(tmp_path)
+    r.step(n=2)
+    r.step(ce=232.0, pe=202.0)                                # cut: CE stop to 202 (CUT uses its own fallback)
+    assert r.engine.state == x.HOLD_ONE and r.ce.sl_trigger == 202.0
+
+    def broken_modify(*a, **k):
+        raise x.BrokerError("modify not accepted")
+
+    r.broker.modify_sl = broken_modify
+    r.step(ce=292.0)                                          # trailing arms: wants 252, modify fails (1)
+    r.step(ce=293.0)                                          # wants 253, modify fails (2) -> alert
+    assert r.ce.modify_fails == 2 and r.ce.sl_trigger == 202.0
+    r.step(ce=310.0, n=3)                                     # wants 270: cancel + re-place, no 60 s grace
+    stops = [o for o in r.broker.orders.values() if o["kind"] == "SL" and o["leg"]["symbol"] == "N25950CE"
+             and o["status"] == "trigger_pending"]
+    assert len(stops) == 1 and stops[0]["trigger"] == 270.0 and r.ce.sl_trigger == 270.0
+    assert r.ce.sl_lost_at is None                            # treated as our own cancel, not a manual one
+    assert r.step(ce=270.0) == x.DONE and r.engine.result["reason"] == "TRAIL_SL"
+
+
+def test_trail_never_modifies_a_triggered_stop(tmp_path):
+    r = Rig(tmp_path)
+    r.step(n=2)
+    r.step(ce=232.0, pe=202.0)
+    r.step(ce=292.0)                                          # trail at 252
+    calls = []
+    real = r.broker.modify_sl
+    r.broker.modify_sl = lambda *a, **k: calls.append(a) or real(*a, **k)
+    o = r.broker.orders[r.ce.sl_oid]
+    o["status"], o["limit"] = "open", 999.0                   # stop has triggered, its limit is not being filled
+    r.clock.advance(20)
+    r.step(ce=320.0)                                          # would want 280 (a big, urgent move)
+    assert calls == []
+    assert r.ce.sl_trigger == 252.0
+
+
+def test_kotak_modify_keeps_total_quantity_after_a_partial_fill(kotak):
+    """The adapter sends filled + target as Kotak's total `qt`; KDN must pass only the unfilled part."""
+    leg = x.Leg("CE", "N25950CE", "1", 25950, 65, 220.0)
+    kotak.adapter.book = [_row("A", "open", filled_quantity=20)]
+    kotak.refresh()
+    kotak.modify_sl(leg, "A", 65, 230.0)
+    assert ("modify", "A", 45, 230.0) in kotak.adapter.calls  # 20 filled + 45 = 65 total, never 85
+
+
+def test_kotak_counts_only_rows_in_its_own_product(kotak, monkeypatch):
+    """Kotak keeps MIS and NRML apart: a sell in the other product opens a short there instead of closing ours."""
+    kotak.product = "MIS"
+    leg = x.Leg("CE", "N25950CE", "1", 25950, 65, 220.0)
+    rows = [
+        {"tradingsymbol": "N25950CE", "product": "NRML", "net_quantity": -65},   # NRML short opened by an NRML sell
+        {"tradingsymbol": "N25950CE", "product": "MIS", "net_quantity": 65, "buy_price": 221.0},
+    ]
+    monkeypatch.setattr(kotak, "_positions", lambda: rows)
+    assert kotak.net_qty(leg) == 65                            # the MIS long is still open
+    assert kotak.avg_buy_price(leg) == 221.0
+    assert kotak.market_sell(leg, 65, "KDN-EXIT") == "K-M"
+    assert ("mkt", "N25950CE", 65, "KDN-EXIT") in kotak.adapter.calls
+
+
+# ---------------------------------------------------------------------------
+# scalper-pro EXIT on a KDN leg: it cancels our stop, then its converted-limit SELL may sit open a while
+# ---------------------------------------------------------------------------
+def test_scalper_pro_exit_in_progress_is_never_doubled(tmp_path):
+    r = Rig(tmp_path)
+    r.step(n=2)
+    r.broker.cancel(r.ce.sl_oid)                              # scalper-pro cancels the KDN stop...
+    r.broker.foreign_sells["N25950CE"] = 65                   # ...and its EXIT (limit ~2% below LTP) is working
+    r.step(n=3)
+    assert r.ce.state == x.LEG_EXITED and r.ce.exit_reason == "EXTERNAL_EXIT"
+    r.step(n=40)                                              # well past the 60 s grace
+    assert sold_qty(r.broker, "N25950CE") == 0                # KDN never sold CE
+    assert not [o for o in r.broker.orders.values() if o["kind"] == "SL" and o["leg"]["symbol"] == "N25950CE"
+                and o["status"] == "trigger_pending"]         # and never put the stop back
+    assert r.engine.state in (x.CUT, x.HOLD_ONE)              # PE carries on
+
+
+def test_time_exit_skips_quantity_an_outside_sell_is_already_selling(tmp_path):
+    r = Rig(tmp_path, start=datetime(2026, 12, 11, 15, 14, 55, tzinfo=IST))
+    r.step(n=2)
+    r.broker.foreign_sells["N25950CE"] = 65                   # you already sent an exit for CE from scalper-pro
+    r.step(n=6)
+    assert r.engine.state == x.DONE
+    assert sold_qty(r.broker, "N25950CE") == 0 and r.ce.exit_reason == "EXTERNAL_EXIT"
+    assert sold_qty(r.broker, "N26000PE") == 65
+
+
+def test_kotak_counts_only_outside_working_sells(kotak):
+    kotak.product = "NRML"
+    leg = x.Leg("CE", "N25950CE", "1", 25950, 65, 220.0)
+    kotak.adapter.book = [
+        _row("SP_EXIT", "open", order_type="LIMIT", trigger_price=0.0, product="NRML"),          # scalper-pro exit -> counts
+        _row("KDN_SL", "trigger_pending", product="NRML"),                                      # a stop -> not a working sell
+        _row("OURS", "open", order_type="LIMIT", trigger_price=0.0, product="NRML"),             # our own exit -> excluded
+        _row("MIS_EXIT", "open", order_type="LIMIT", trigger_price=0.0, product="MIS"),          # other product
+        _row("DONE", "complete", order_type="LIMIT", trigger_price=0.0, product="NRML"),         # finished
+        _row("PART", "open", order_type="LIMIT", trigger_price=0.0, product="NRML", filled_quantity=40),  # 25 left
+    ]
+    kotak.refresh()
+    assert kotak.pending_foreign_sell_qty(leg, {"OURS"}) == 65 + 25

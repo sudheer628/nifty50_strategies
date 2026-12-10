@@ -75,7 +75,7 @@ class DeltaNeutralConfig:
     strike_step: int = 50
     delta_threshold: float = 0.02
     lots: int = 1
-    product: str = "MIS"
+    product: str = "NRML"
     limit_price_buffer_pct: float = 1.0
     fill_timeout_seconds: float = 15.0
     fill_poll_interval_seconds: float = 1.5
@@ -170,7 +170,7 @@ def load_config(config_path: Path | None = None) -> DeltaNeutralConfig:
 
     dry_raw = raw.get("DRY_RUN", raw.get("dry_run", True))
     dry_run = bool(dry_raw) if isinstance(dry_raw, bool) else str(dry_raw).strip().lower() != "false"
-    product = str(raw.get("product", "MIS")).strip().upper()
+    product = str(raw.get("product", "NRML")).strip().upper()
     if product not in ("NRML", "MIS"):
         raise ValueError(f"Unsupported Kotak product {product!r}; expected 'NRML' or 'MIS'")
     raw_days = raw.get("allowed_weekdays", [0, 1, 2, 3, 4])
