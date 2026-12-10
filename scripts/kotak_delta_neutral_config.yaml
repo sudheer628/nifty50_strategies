@@ -1,0 +1,32 @@
+# Configuration for Kotak Neo NIFTY50 Delta-Neutral ITM Buyer
+# Runs every minute from 09:25 to 10:45 IST (03:55 to 05:15 UTC), Monday to Friday.
+
+# Trading window (IST HH:MM) & weekdays (0=Mon .. 4=Fri)
+window_start_ist: "09:25"
+window_end_ist: "10:45"
+poll_offset_seconds: 15
+allowed_weekdays: [4]           # Testing Fridays only; change to [0, 1, 2, 3, 4] for Mon-Fri
+
+# Strike & delta rules
+strike_step: 50
+itm_offset: 100
+delta_threshold: 0.02
+
+# Order execution settings
+lots: 1
+product: "NRML"                 # "NRML" (carryforward) or "MIS" (intraday auto square-off)
+limit_price_buffer_pct: 1.0     # Buffer above option ask/LTP for BUY LIMIT price
+fill_timeout_seconds: 15
+fill_poll_interval_seconds: 1.5
+order_tag: "KDN-BUY"
+
+# Safety controls
+DRY_RUN: true                   # Real orders only when set to false
+skip_expiry_day: true           # Uses Redis key is_nifty_expiry_day ("yes"/"no")
+kill_switch_file: "STOP"        # File in repo root that halts trading immediately
+
+# Data sources, ledger & logs (Ubuntu VM1 paths)
+signals_db_dir: "/home/ubuntu/sqlite"
+signals_max_age_seconds: 90
+state_db_path: "/home/ubuntu/sqlite/strategies/kotak_delta_neutral.db"
+log_dir: "/home/ubuntu/logs"
