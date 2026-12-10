@@ -154,6 +154,7 @@ touch /home/ubuntu/nifty50_strategies/STOP
 - **Delete the file afterwards** (`rm /home/ubuntu/nifty50_strategies/STOP`), or tomorrow will be skipped too.
 
 **Sell one leg yourself (scalper-pro / Kotak app)**
+0. *(scalper-pro only)* KDN legs are not in scalper-pro's ledger, so first **import the leg** from scalper-pro's broker preview. It is adopted as `BROKER_SYNC` with Auto EOD off, so scalper-pro's 15:00 square-off still ignores it. Don't arm a scalper-pro stop or target on it.
 1. Kotak blocks the sell while the KDN stop holds the quantity, so **cancel that leg's KDN stop first**.
 2. The SELL script sees the cancel and **waits 60 s** instead of putting the stop back (`manual_cancel_grace_s`). Discord shows "SL order cancelled".
 3. **Sell the leg within 60 s.** The script sees the quantity is gone, logs `EXTERNAL_EXIT` and stops managing that leg. It never sells it itself.
@@ -176,7 +177,11 @@ Limit: avoid cancelling a stop in the ~2 seconds right after the first leg exits
 
 ---
 
-## 8. Other scripts in this repo – no conflict
+## 8. Other tools on the same account – no conflict
+
+**scalper-pro** (portal) only manages positions in its own ledger. Its 15:00 IST auto square-off, 15:10 cron fallback, Square-off ALL, protective stops and VM target/trail never touch KDN legs unless you import a leg and arm something on it yourself (don't). See `scalper-pro/KDN_AUTOMATION_NOTES.md`. The two programs share no lock; they stay safe by keeping out of each other's positions.
+
+### Other scripts in this repo
 
 The Tue/Thu exit managers, alpha FSM, 20% peak exit and `cycle_pl_monitor.py` only act on contracts **of their own cycle**: Redis `fno:{broker}:enabled:*` keys and cycle-DB legs. With Tue/Thu on **Upstox** (the default), they never see KDN's Kotak positions.
 
