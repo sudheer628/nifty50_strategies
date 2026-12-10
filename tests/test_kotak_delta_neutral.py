@@ -422,10 +422,42 @@ def test_restart_resumes_from_saved_state(tmp_path):
 def test_lost_stop_is_replaced_not_forgotten(tmp_path):
     r = Rig(tmp_path)
     r.step(n=2)
-    r.broker.cancel(r.ce.sl_oid)                              # someone cancels the stop by hand
-    r.step(n=2)
+    r.broker.cancel(r.ce.sl_oid)                              # someone cancels the stop and does NOT sell
+    r.step(n=20)                                              # 40 s: still inside the 60 s grace -> no new stop yet
+    assert r.ce.sl_oid is None
+    r.step(n=15)                                              # past 60 s -> stop is back
     assert r.ce.sl_oid and r.broker.order(r.ce.sl_oid).status == "trigger_pending"
     assert r.ce.sl_trigger == 212.0
+
+
+def test_you_cancel_the_stop_and_sell_in_scalper_pro(tmp_path):
+    """Your workflow: cancel the KDN stop in the portal, then sell the leg there. The script must stand down."""
+    r = Rig(tmp_path)
+    r.step(n=2)
+    old_stop = r.ce.sl_oid
+    r.broker.cancel(old_stop)                                 # 1. you cancel the stop
+    r.step(n=5)                                               # 10 s later...
+    stops_now = [o for o in r.broker.orders.values() if o["kind"] == "SL" and o["leg"]["symbol"] == "N25950CE"
+                 and o["status"] == "trigger_pending"]
+    assert stops_now == []                                    # script has NOT re-placed it (your sell is not blocked)
+    r.broker.positions["N25950CE"] = 0                        # 2. you sell CE in scalper-pro
+    r.step(n=3)
+    assert r.ce.state == x.LEG_EXITED and r.ce.exit_reason == "EXTERNAL_EXIT"
+    assert sold_qty(r.broker, "N25950CE") == 0                # script never sold CE itself
+    assert r.engine.state in (x.CUT, x.HOLD_ONE)              # PE carries on under the normal cut rule
+    r.step(n=40)
+    assert not [o for o in r.broker.orders.values() if o["kind"] == "SL" and o["leg"]["symbol"] == "N25950CE"
+                and o["status"] == "trigger_pending"]         # and no CE stop ever comes back
+
+
+def test_price_hits_stop_level_during_the_grace_window(tmp_path):
+    r = Rig(tmp_path)
+    r.step(n=2)
+    r.broker.cancel(r.ce.sl_oid)
+    r.step(n=3)
+    r.step(ce=211.0, n=3)                                     # falls through 212 while unprotected
+    assert r.ce.state == x.LEG_EXITED and r.ce.exit_reason == "STOP_LOST_BELOW_MARKET"
+    assert sold_qty(r.broker, "N25950CE") == 65
 
 
 def test_events_are_logged(tmp_path):

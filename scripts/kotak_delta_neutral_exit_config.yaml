@@ -22,6 +22,7 @@ modify_min_interval_s: 15       # smaller moves are rate limited to one per 15 s
 unfilled_sl_market_after_s: 10  # stop triggered but unfilled this long -> cancel and sell at market
 max_step_failures: 3            # repeated order failures -> close that leg at market
 position_check_s: 10            # how often to compare broker quantity with ours (catches a manual/scalper-pro sell)
+manual_cancel_grace_s: 60       # a stop YOU cancel is not re-placed for 60 s, so you can sell that leg from scalper-pro
 daily_loss_cap_pts: 50          # combined open + closed loss at/below -50 -> flatten
 
 # Safety

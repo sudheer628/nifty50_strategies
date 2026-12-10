@@ -1,5 +1,7 @@
 # Intraday Delta-Neutral (KDN) – BUY + SELL
 
+> **Day-to-day use:** see `docs/KDN_OPERATOR_GUIDE.md` (behaviour, manual actions, checks). This file keeps the design decisions and risks.
+
 Status: **IMPLEMENTED – ships in paper mode (`DRY_RUN: true` in both YAML files).** Written 10 Dec 2026.
 Owner: Sai · Broker: Kotak Neo · Tests: 35 new + 19 updated existing, all passing.
 
@@ -91,6 +93,7 @@ Stops are **SL-limit** (Kotak blocks SL-M on options). The limit sits `KOTAK_STO
 
 - Touches only the two symbols in today's ledger row, and never more than the ledger quantity: sells are capped at `min(ledger qty, held)`; the watchdog cancels only SELL orders of that size or smaller.
 - **Manual / scalper-pro sell:** every 10 s the script compares the broker quantity with its own. Two readings in a row below 65 → that leg's stop is cancelled (so it can't sell a position you already sold) and any remainder is sold. The other leg then follows the normal cut rule.
+- **Selling one leg yourself (scalper-pro):** Kotak blocks the sell while the KDN stop holds the quantity, so cancel the stop first. The script then waits 60 s (`manual_cancel_grace_s`) instead of re-placing it; once it sees the quantity gone it stands down for that leg (`EXTERNAL_EXIT`) and the other leg follows the cut rule. If you don't sell within 60 s the stop is re-placed; if price reaches the stop level during the wait, the leg is sold at market.
 - A pre-existing stop is adopted only if it has the same quantity and a trigger within 1 point of ours; anything else is left alone.
 - Every place/modify/cancel/sell runs under `broker_execution_lock("kotak")`; market sells re-read the position under the lock.
 - Single instance via file lock; `--flatten-only` (watchdog) is deliberately lock-free.
@@ -115,7 +118,7 @@ full-day rehearsal for step 1 of go-live.
 | `scripts/kotak_delta_neutral_exit.py` | **new** |
 | `scripts/kotak_delta_neutral_exit_config.yaml` | **new** |
 | `scripts/kotak_delta_neutral_crontab.txt` | **new** (copy-paste cron lines, UTC) |
-| `tests/test_kotak_delta_neutral.py` | **new** (51 tests, incl. manual-sell detection, isolation tests and real Kotak order rows) |
+| `tests/test_kotak_delta_neutral.py` | **new** (53 tests, incl. manual-sell detection, isolation tests and real Kotak order rows) |
 | `tests/test_kotak_delta_neutral_buy.py` | updated 8 tests to the new design; added hand-off assertions |
 
 Command line (exit script): *(none)* = run the watcher · `--once` one tick · `--status` today's saved state ·

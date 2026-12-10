@@ -89,6 +89,7 @@ class ExitConfig:
     daily_loss_cap_pts: float = 50.0
     max_step_failures: int = 3
     position_check_s: float = 10.0
+    manual_cancel_grace_s: float = 60.0
     product: str = "MIS"
     dry_run: bool = True
     paper_sl_limit_buffer_pct: float = 2.0
@@ -139,6 +140,7 @@ def load_exit_config(path: Path | None = None) -> ExitConfig:
         daily_loss_cap_pts=f("daily_loss_cap_pts", d.daily_loss_cap_pts),
         max_step_failures=int(raw.get("max_step_failures", d.max_step_failures)),
         position_check_s=f("position_check_s", d.position_check_s),
+        manual_cancel_grace_s=f("manual_cancel_grace_s", d.manual_cancel_grace_s),
         product=product,
         dry_run=dry,
         paper_sl_limit_buffer_pct=f("paper_sl_limit_buffer_pct", d.paper_sl_limit_buffer_pct),
@@ -187,6 +189,7 @@ class Leg:
     fails: int = 0
     unknown_ticks: int = 0
     short_checks: int = 0          # consecutive position reads showing less than we bought
+    sl_lost_at: float | None = None  # when a stop was cancelled outside the script (grace before re-placing)
 
 
 @dataclass
@@ -923,9 +926,17 @@ class ExitEngine:
         if o.status == S_COMPLETE:
             self._finish_leg(leg, o.avg_price or leg.sl_trigger, "SL")
         elif o.status in S_CANCELLED:
-            self._event("SL_LOST", leg.sl_oid, None, f"{leg.side} SL is {o.status}; will re-place")
-            self._alert("SL order lost", f"{leg.side} {leg.symbol} SL was {o.status}", 0xE67E22)
+            grace = int(self.cfg.manual_cancel_grace_s)
+            self._event("SL_LOST", leg.sl_oid, None, f"{leg.side} SL is {o.status}; re-placing in {grace}s unless sold")
+            self._alert(
+                "SL order cancelled",
+                f"{leg.side} {leg.symbol} stop is {o.status}. If you cancelled it to sell manually, sell within "
+                f"{grace}s and the script will stand down for this leg. Otherwise the stop is re-placed after {grace}s "
+                f"(sooner, at market, if the price falls to the stop level).",
+                0xE67E22,
+            )
             leg.sl_oid = None
+            leg.sl_lost_at = self.now_fn().timestamp()
         elif o.status == S_OPEN and ltp is not None and leg.sl_trigger is not None and ltp <= leg.sl_trigger:
             now_ts = self.now_fn().timestamp()
             if leg.sl_open_since is None:
@@ -939,6 +950,26 @@ class ExitEngine:
     def _replace_missing_sl(self, leg: Leg, trigger: float) -> None:
         if leg.state != LEG_OPEN or leg.closing or leg.sl_oid:
             return
+        if leg.sl_lost_at is not None:
+            # Stop was cancelled outside the script (e.g. by you, to sell from scalper-pro, where Kotak blocks a
+            # sell while a stop holds the quantity). Do not re-place it at once, or your sell is blocked again.
+            held = self.broker.net_qty(leg)
+            if held is not None and held < leg.qty:
+                self._event("EXTERNAL_EXIT", None, self._px(leg), f"{leg.side} sold outside: broker holds {held} of {leg.qty}")
+                self._alert("Leg sold outside the script", f"{leg.side} {leg.symbol}: holds {held} of {leg.qty}; standing down.", 0xE67E22)
+                leg.sl_lost_at = None
+                self._begin_leg_close(leg, "EXTERNAL_EXIT")  # sells only a remainder, if any
+                return
+            px = self._px(leg)
+            if px is not None and px <= trigger:
+                leg.sl_lost_at = None
+                leg.sl_trigger = round_tick(trigger)
+                self._begin_leg_close(leg, "STOP_LOST_BELOW_MARKET")
+                return
+            if self.now_fn().timestamp() - leg.sl_lost_at < self.cfg.manual_cancel_grace_s:
+                return
+            leg.sl_lost_at = None
+            self._alert("Stop re-placed", f"{leg.side} {leg.symbol}: no manual sell seen; stop back at {round_tick(trigger)}.", 0xE67E22)
         adopted = self.broker.find_open_sl(leg, leg.qty, round_tick(trigger))
         if adopted:
             leg.sl_oid, leg.sl_trigger = adopted, round_tick(trigger)
