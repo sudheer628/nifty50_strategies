@@ -486,8 +486,22 @@ class KotakBroker(ExitBroker):
         remaining = max(0, int(qty) - filled)
         if remaining <= 0:
             raise BrokerError("modify_sl: stop already fully filled")
+        trig = round_tick(trigger)
+        limit = round_tick(self.adapter._stop_limit_price(trig))
+        payload = {
+            # Kotak Neo "Modify Order API": POST /quick/order/vr/modify with ONE form field `jData`
+            # (URL-encoded JSON). The shared adapter sends plain form fields, which Kotak rejects as
+            # "body invalid" (seen live 11-Dec-2026), so KDN builds the documented body itself.
+            "am": "NO", "dq": "0", "es": str(row.get("exchange_segment") or row.get("exchange") or "nse_fo"),
+            "mp": "0", "pc": self.product, "pf": "N", "pr": f"{limit:.2f}", "pt": "SL",
+            "qt": str(filled + remaining),  # TOTAL order quantity (stays at 65 after a partial fill)
+            "rt": "DAY", "tp": f"{trig:.2f}", "ts": leg.symbol, "tk": str(leg.token or row.get("instrument_token") or ""),
+            "tt": "S", "no": str(order_id),
+        }
         self._locked(
-            lambda: self.adapter.modify_exit_order_slm(self._tok(), row, remaining, trigger, tag="KDN-SL"),
+            lambda: self.adapter._post_order_request(
+                self.adapter._endpoint("/quick/order/vr/modify", self._tok()), self._tok(), payload, "modify", jdata=True
+            ),
             "modify_sl",
         )
 
@@ -774,6 +788,7 @@ class ExitEngine:
         self.best_price: float | None = None
         self.trailing = False
         self.last_modify_ts = 0.0
+        self.modify_broken = False  # set on the first failed modify: cancel + re-place for the rest of the day
         self.closing_reason = ""
         self.result: dict[str, Any] = {}
         self._refresh_errors = 0
@@ -794,7 +809,7 @@ class ExitEngine:
             "state": self.state,
             "legs": {k: asdict(v) for k, v in self.legs.items()},
             "cut_side": self.cut_side, "cut_price": self.cut_price, "best_price": self.best_price,
-            "trailing": self.trailing, "last_modify_ts": self.last_modify_ts,
+            "trailing": self.trailing, "last_modify_ts": self.last_modify_ts, "modify_broken": self.modify_broken,
             "closing_reason": self.closing_reason, "result": self.result,
         }
         if isinstance(self.broker, PaperBroker):
@@ -809,6 +824,7 @@ class ExitEngine:
         self.best_price = data.get("best_price")
         self.trailing = bool(data.get("trailing"))
         self.last_modify_ts = float(data.get("last_modify_ts") or 0.0)
+        self.modify_broken = bool(data.get("modify_broken"))
         self.closing_reason = data.get("closing_reason", "")
         self.result = data.get("result", {})
         if isinstance(self.broker, PaperBroker) and data.get("paper_broker"):
@@ -1135,10 +1151,15 @@ class ExitEngine:
 
         trigger = round_tick(px - self.cfg.kept_stop_pts)
         if kept.sl_oid and o is not None and o.status == S_TRIG:
+            if self.modify_broken:
+                self._event("CUT_REPLACE", kept.sl_oid, trigger, "modify unavailable today; cancel + re-place")
+                self.broker.cancel(kept.sl_oid)
+                return
             try:  # modify keeps the leg protected the whole time
                 self.broker.modify_sl(kept, kept.sl_oid, kept.qty, trigger)
             except BrokerError as exc:
                 self._event("CUT_MODIFY_FAILED", kept.sl_oid, trigger, f"{exc}; falling back to cancel")
+                self._mark_modify_broken(kept, str(exc))
                 self.broker.cancel(kept.sl_oid)
                 return
             kept.sl_trigger = trigger
@@ -1214,8 +1235,8 @@ class ExitEngine:
             return  # only a waiting stop is moved; a triggered/unknown one is handled by _watch_sl
         if kept.self_cancel_oid:
             return  # a cancel-and-replace is already in progress
-        if kept.modify_fails >= 2:
-            # modify keeps failing on this account: cancel and re-place at the new level instead
+        if self.modify_broken:
+            # modify failed earlier today: cancel and re-place at the new level instead
             kept.self_cancel_oid, kept.pending_trigger = kept.sl_oid, desired
             ok = self.broker.cancel(kept.sl_oid)
             self._event("TRAIL_REPLACE", kept.sl_oid, desired, f"modify unavailable; cancel ok={ok}")
@@ -1228,13 +1249,17 @@ class ExitEngine:
         except BrokerError as exc:
             kept.modify_fails += 1
             self._event("TRAIL_MODIFY_FAILED", kept.sl_oid, desired, f"try {kept.modify_fails}: {exc}")
-            if kept.modify_fails == 2:
-                self._alert("Stop modify failing", f"{kept.side} {kept.symbol}: switching to cancel + re-place for trailing.", 0xE67E22)
-            return
+            self._mark_modify_broken(kept, str(exc))
+            return  # next trail step uses cancel + re-place
         kept.modify_fails = 0
         kept.sl_trigger = desired
         self.last_modify_ts = self.now_fn().timestamp()
         self._event("TRAIL_MOVED", kept.sl_oid, desired, f"best {self.best_price:.2f}")
+
+    def _mark_modify_broken(self, leg: Leg, why: str) -> None:
+        if not self.modify_broken:
+            self.modify_broken = True
+            self._alert("Stop modify failed", f"{leg.side} {leg.symbol}: {why[:150]}. Using cancel + re-place for the rest of today.", 0xE67E22)
 
     # -- CLOSING -----------------------------------------------------------
     def _begin_closing(self, reason: str) -> None:

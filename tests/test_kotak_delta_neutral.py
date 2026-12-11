@@ -488,9 +488,15 @@ class _FakeAdapter:
         self.calls.append(("slm", position["tradingsymbol"], qty, trigger, product))
         return {"success": True, "order_id": "K-1"}
 
-    def modify_exit_order_slm(self, token, order, qty, trigger, tag=""):
-        self.calls.append(("modify", order.get("order_id"), qty, trigger))
-        return {"success": True, "order_id": order.get("order_id")}
+    def _stop_limit_price(self, trigger):
+        return round(trigger * 0.98 / 0.05) * 0.05
+
+    def _endpoint(self, path, token):
+        return "https://kotak.invalid" + path
+
+    def _post_order_request(self, url, token, payload, action, jdata=False):
+        self.calls.append(("post", action, url, jdata, dict(payload)))
+        return {"success": True, "order_id": payload.get("no")}
 
     def cancel_order(self, token, oid):
         self.calls.append(("cancel", oid))
@@ -562,7 +568,22 @@ def test_kotak_place_modify_cancel_pass_through(kotak):
     kotak.modify_sl(leg, "K-1", 65, 202.0)
     assert kotak.cancel("K-1") is True
     kinds = [c[0] for c in kotak.adapter.calls]
-    assert kinds == ["slm", "modify", "cancel"]
+    assert kinds == ["slm", "post", "cancel"]
+
+
+def test_kotak_modify_uses_the_documented_jdata_body(kotak):
+    """Kotak docs: Modify Order API body is ONE field `jData`; `no` names the order. Plain form -> "body invalid"."""
+    leg = x.Leg("CE", "NIFTY26D1525700CE", "52800", 25700, 65, 175.65)
+    kotak.adapter.book = [_row("261211000144694", "trigger_pending", trading_symbol="NIFTY26D1525700CE",
+                               trigger_price=156.1, quantity=65)]
+    kotak.refresh()
+    kotak.modify_sl(leg, "261211000144694", 65, 206.1)
+    _, action, url, jdata, body = kotak.adapter.calls[-1]
+    assert action == "modify" and url.endswith("/quick/order/vr/modify") and jdata is True
+    assert body["no"] == "261211000144694" and body["pt"] == "SL" and body["tt"] == "S"
+    assert body["tp"] == "206.10" and float(body["pr"]) < 206.1 and body["qt"] == "65"
+    assert body["ts"] == "NIFTY26D1525700CE" and body["tk"] == "52800"
+    assert body["pc"] == "NRML" and body["es"] == "nse_fo" and body["rt"] == "DAY"
 
 
 def test_kotak_refresh_failure_clears_cache_and_raises(kotak):
@@ -928,26 +949,40 @@ def test_unfilled_converted_market_exit_is_requoted(tmp_path):
     assert r.broker.positions == {"N25950CE": 0, "N26000PE": 0}
 
 
-def test_trail_switches_to_cancel_and_replace_when_modify_keeps_failing(tmp_path):
+def test_trail_switches_to_cancel_and_replace_after_the_first_failed_modify(tmp_path):
     r = Rig(tmp_path)
     r.step(n=2)
-    r.step(ce=232.0, pe=202.0)                                # cut: CE stop to 202 (CUT uses its own fallback)
+    r.step(ce=232.0, pe=202.0)                                # cut: CE stop to 202 (modify works in paper)
     assert r.engine.state == x.HOLD_ONE and r.ce.sl_trigger == 202.0
 
     def broken_modify(*a, **k):
-        raise x.BrokerError("modify not accepted")
+        raise x.BrokerError("modify_sl: body invalid")
 
     r.broker.modify_sl = broken_modify
-    r.step(ce=292.0)                                          # trailing arms: wants 252, modify fails (1)
-    r.step(ce=293.0)                                          # wants 253, modify fails (2) -> alert
-    assert r.ce.modify_fails == 2 and r.ce.sl_trigger == 202.0
-    r.step(ce=310.0, n=3)                                     # wants 270: cancel + re-place, no 60 s grace
+    r.step(ce=292.0)                                          # trailing arms: wants 252, modify fails once
+    assert r.engine.modify_broken and r.ce.sl_trigger == 202.0
+    r.step(ce=310.0, n=3)                                     # wants 270: cancel + re-place right away
     stops = [o for o in r.broker.orders.values() if o["kind"] == "SL" and o["leg"]["symbol"] == "N25950CE"
              and o["status"] == "trigger_pending"]
     assert len(stops) == 1 and stops[0]["trigger"] == 270.0 and r.ce.sl_trigger == 270.0
     assert r.ce.sl_lost_at is None                            # treated as our own cancel, not a manual one
     assert r.step(ce=270.0) == x.DONE and r.engine.result["reason"] == "TRAIL_SL"
 
+
+def test_after_a_failed_modify_the_cut_skips_modify_and_survives_restart(tmp_path):
+    r = Rig(tmp_path)
+    r.step(n=2)
+    r.engine.modify_broken = True
+    r.engine._save()
+    r.engine = r._engine(first=False)                         # restart keeps the day's switch
+    assert r.engine.modify_broken
+    calls = []
+    r.broker.modify_sl = lambda *a, **k: calls.append(a)
+    r.step(ce=232.0, pe=202.0, n=3)                           # PE stops out -> cut CE via cancel + re-place
+    assert calls == [] and r.engine.state == x.HOLD_ONE and r.ce.sl_trigger == 202.0
+    stops = [o for o in r.broker.orders.values() if o["kind"] == "SL" and o["leg"]["symbol"] == "N25950CE"
+             and o["status"] == "trigger_pending"]
+    assert len(stops) == 1 and stops[0]["trigger"] == 202.0
 
 def test_trail_never_modifies_a_triggered_stop(tmp_path):
     r = Rig(tmp_path)
@@ -971,7 +1006,8 @@ def test_kotak_modify_keeps_total_quantity_after_a_partial_fill(kotak):
     kotak.adapter.book = [_row("A", "open", filled_quantity=20)]
     kotak.refresh()
     kotak.modify_sl(leg, "A", 65, 230.0)
-    assert ("modify", "A", 45, 230.0) in kotak.adapter.calls  # 20 filled + 45 = 65 total, never 85
+    body = kotak.adapter.calls[-1][4]
+    assert body["qt"] == "65"                                 # Kotak's total order quantity: 20 filled + 45 open, never 85
 
 
 def test_kotak_counts_only_rows_in_its_own_product(kotak, monkeypatch):

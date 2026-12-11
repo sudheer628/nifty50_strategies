@@ -28,7 +28,7 @@ Design notes and risk list: `docs/INTRADAY_DELTA_NEUTRAL_PLAN.md`. Companion not
 | `scripts/kotak_delta_neutral_exit.py` | SELL (exit) script + watchdog (`--status` prints today's saved state; `null` = nothing saved yet) |
 | `scripts/kotak_delta_neutral_exit_config.yaml` | SELL settings |
 | `scripts/kotak_delta_neutral_crontab.txt` | The 6 cron lines (UTC) |
-| `tests/test_kotak_delta_neutral.py`, `tests/test_kotak_delta_neutral_buy.py`, `tests/test_itm1_strikes.py` | 80 tests, no broker/network needed |
+| `tests/test_kotak_delta_neutral.py`, `tests/test_kotak_delta_neutral_buy.py`, `tests/test_itm1_strikes.py` | 83 tests, no broker/network needed |
 | `/home/ubuntu/sqlite/strategies/kotak_delta_neutral.db` | Ledger (`daily_entries`), SELL state (`kdn_exit_state`) and event log (`kdn_exit_events`) |
 | `/home/ubuntu/logs/kdn_*_<date>.log`, `kotak_delta_neutral_exit_<date>.log` | Daily logs |
 
@@ -110,7 +110,12 @@ Cron also restarts both scripts every 5 minutes, as insurance. A restart is harm
 
 **About "market" sells:** SEBI does not allow market orders for retail algo trading, so Kotak converts every API market order into a **limit order a band below LTP**: 2% for premiums of ₹100–500, 3% for ₹10–100, 1% above ₹500. The order book then shows it as `L`, not `MKT`; your scalper-pro "EXIT MKT" orders look the same. In a fast fall that limit can sit unfilled, so if a KDN exit order is still open after **10 s** (`exit_requote_s`), the script cancels it and sends a new one at the fresh price (`EXIT_REQUOTE`). The new order is re-sized from the broker position, so it never over-sells.
 
-**About modifying stops:** Kotak's modify takes the order's **total** quantity. KDN always keeps that at 65, even after a partial fill, and only moves a stop that is still waiting ("trigger pending"). Modify is the part of the API least proven on this account. If two trail modifies fail in a row, KDN switches to **cancel + re-place** at the new level for the rest of that leg (`TRAIL_REPLACE`, with a Discord alert). Its own cancel does not start the 60-second manual-cancel wait. (The cut step already falls back to cancel + place on its own.)
+**About modifying stops:** on 11-Dec-2026 Kotak rejected our first live modify with `body invalid`. Kotak's docs say the Modify Order API body is a single `jData` field (URL-encoded JSON) with `no` = the order to change. The shared adapter (and scalper-pro) send plain form fields instead. KDN now builds the documented `jData` body itself (`am dq es mp pc pf pr pt qt rt tp ts tk tt no`). The shared adapter used by the Tue/Thu exit managers is unchanged.
+- **Quantity:** `qt` is the order's **total** quantity, so it stays 65 even after a partial fill.
+- **Only waiting stops:** KDN only modifies a stop that is still "trigger pending".
+- **One failure switches it off for the day:** if any modify fails, KDN alerts once ("Stop modify failed") and uses **cancel + re-place** for every later stop move that day. That covers both the cut and the trail, and survives a restart. Its own cancels don't start the 60-second manual-cancel wait.
+
+**Why modify is worth having:** the stop stays live the whole time; one API call instead of two; the order number doesn't change; and there's no risk that the cancel goes through but the new stop is rejected. **Cancel + re-place** leaves about 1–2 s without a stop on each move. If the new stop is rejected, KDN retries, then sells the leg at market after 3 failures, or at once if price is already below the stop level.
 
 **About the stops:** Kotak rejects SL-M orders on options, so stops are **SL-limit**. The limit is 2% below the trigger (`KOTAK_STOP_LIMIT_BUFFER_PCT`); for example, a 212 trigger gets a limit of about 207.75. In a very fast fall the limit can be skipped over. The 10-second "triggered but unfilled" rule covers that case.
 
