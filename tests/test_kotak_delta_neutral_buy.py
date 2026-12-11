@@ -183,7 +183,7 @@ def test_stale_signals_db_skips_the_minute_by_default(tmp_path: Path):
     now_ist = datetime(2026, 12, 10, 9, 40, 15, tzinfo=IST)
     _create_signals_db(
         tmp_path, now_ist,
-        row_ts=int(now_ist.timestamp()) - 120,  # 120s old > 90s limit
+        row_ts=int(now_ist.timestamp()) - 300,  # 300s old > 180s limit
         spot=25600.0,
         ce_strike=25550, ce_delta=0.90,
         pe_strike=25650, pe_delta=-0.10,
@@ -209,7 +209,7 @@ def test_stale_signals_db_falls_back_to_kotak_black_scholes_when_enabled(tmp_pat
     # Create a stale row (120s old > 90s limit)
     _create_signals_db(
         tmp_path, now_ist,
-        row_ts=int(now_ist.timestamp()) - 120,
+        row_ts=int(now_ist.timestamp()) - 300,
         spot=25500.0,
         ce_strike=25400, ce_delta=0.90,
         pe_strike=25600, pe_delta=-0.10,
@@ -424,3 +424,21 @@ def test_allowed_weekdays_guard_and_default_config(tmp_path: Path):
     assert default_cfg.window_start_ist == "09:30"
     assert default_cfg.allow_bs_fallback is False
     assert default_cfg.product == "NRML"
+
+
+def test_row_as_old_as_the_live_feed_is_accepted(tmp_path: Path):
+    """11-Dec-2026: signals rows were always 135 s old at the :15 tick; that must not skip the minute."""
+    now_ist = datetime(2026, 12, 11, 9, 30, 15, tzinfo=IST)
+    _create_signals_db(
+        tmp_path, now_ist,
+        row_ts=int(now_ist.timestamp()) - 135,
+        spot=25600.0,
+        ce_strike=25550, ce_delta=0.90,
+        pe_strike=25650, pe_delta=-0.10,
+    )
+    shipped = kdn.load_config().signals_max_age_seconds          # the value in the YAML you deploy
+    cfg = _base_cfg(tmp_path, dry_run=True, signals_max_age_seconds=shipped)
+    redis = FakeRedis({"is_market_holiday": "no", "is_nifty_expiry_day": "no", "nifty_next_option_expiry_date": "2026-12-15"})
+    with patch("common.calendar_utils.check_nse_holiday", return_value=False):
+        res = kdn.run_single_iteration(cfg=cfg, now_ist=now_ist, redis_client=redis)
+    assert res["status"] != "SKIP_STALE_SIGNALS"

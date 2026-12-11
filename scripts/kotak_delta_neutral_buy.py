@@ -85,7 +85,7 @@ class DeltaNeutralConfig:
     allow_bs_fallback: bool = False
     kill_switch_file: str = "STOP"
     signals_db_dir: str = "/home/ubuntu/sqlite"
-    signals_max_age_seconds: int = 90
+    signals_max_age_seconds: int = 180
     state_db_path: str = "/home/ubuntu/sqlite/strategies/kotak_delta_neutral.db"
     log_dir: str = "/home/ubuntu/logs"
 
@@ -199,7 +199,7 @@ def load_config(config_path: Path | None = None) -> DeltaNeutralConfig:
         allow_bs_fallback=bool(raw.get("allow_bs_fallback", False)),
         kill_switch_file=str(raw.get("kill_switch_file", "STOP")),
         signals_db_dir=str(raw.get("signals_db_dir", "/home/ubuntu/sqlite")),
-        signals_max_age_seconds=int(raw.get("signals_max_age_seconds", 90)),
+        signals_max_age_seconds=int(raw.get("signals_max_age_seconds", 180)),
         state_db_path=str(raw.get("state_db_path", "/home/ubuntu/sqlite/strategies/kotak_delta_neutral.db")),
         log_dir=str(raw.get("log_dir", "/home/ubuntu/logs")),
     )

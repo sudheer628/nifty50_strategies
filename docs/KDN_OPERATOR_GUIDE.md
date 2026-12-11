@@ -68,7 +68,7 @@ Cron also restarts both scripts every 5 minutes, as insurance. A restart is harm
 ## 4. BUY behaviour
 
 - **Strikes:** ITM1 on the nearest weekly expiry. Example: spot 25,963 → CE 25950, PE 26000.
-- **Data:** delta comes from the signals DB, the same data the research used. If that row is older than 90 s, the minute is skipped. No Black-Scholes fallback (`allow_bs_fallback: false`).
+- **Data:** delta comes from the signals DB, the same data the research used. Its rows land about 2 minutes after their minute stamp (always 135 s old at the :15 tick, seen 11-Dec-2026), so a row older than **180 s** (`signals_max_age_seconds`) skips that minute. The limit price itself comes from a fresh Kotak quote at order time. No Black-Scholes fallback (`allow_bs_fallback: false`).
 - **One pair per day:**
   - A live entry is reserved in the ledger before any order is sent.
   - If a second run starts, it sees `ALREADY_ENTERED_TODAY`.

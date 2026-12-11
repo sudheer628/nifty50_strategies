@@ -29,6 +29,6 @@ kill_switch_file: "STOP"        # File in repo root that halts trading immediate
 
 # Data sources, ledger & logs (Ubuntu VM1 paths)
 signals_db_dir: "/home/ubuntu/sqlite"
-signals_max_age_seconds: 90
+signals_max_age_seconds: 180   # signals rows land ~2 min after their minute stamp (seen 11-Dec-2026: always 135 s old at :15)
 state_db_path: "/home/ubuntu/sqlite/strategies/kotak_delta_neutral.db"
 log_dir: "/home/ubuntu/logs"
