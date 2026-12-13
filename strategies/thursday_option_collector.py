@@ -1109,6 +1109,11 @@ def main() -> int:
         help="Run 1-minute delta-neutral ITM1 entry check from signals_data_<YYYY>_<MM>.db",
     )
     parser.add_argument(
+        "--simulate",
+        action="store_true",
+        help="With --delta-entry: evaluate delta condition only without writing DB or placing orders",
+    )
+    parser.add_argument(
         "--monitor-only",
         action="store_true",
         help="Monitor/collect existing active cycle only; skip fresh entry and midweek fallback",
@@ -1119,7 +1124,7 @@ def main() -> int:
         import json as _json
         res = run_delta_entry_tick(
             dry_run=args.dry_run,
-            simulate_only=False,
+            simulate_only=args.simulate,
             execute_buy=args.execute_buy,
             force=args.force,
             respect_poll_offset=True,
