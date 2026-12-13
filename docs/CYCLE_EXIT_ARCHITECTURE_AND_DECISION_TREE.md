@@ -8,13 +8,19 @@
 
 ## 1. Core Architectural Rules
 
-### Rule 1: Single BUY Idempotency (Never Repeat at 10:02 AM or Subsequent Iterations)
-* **Principle**: Once a paired BUY order is executed at 09:32 AM, the cycle is permanently recorded. The bot will **never** place another BUY order for the same cycle, regardless of how many times the collector cron runs (e.g. 10:02 AM, 10:32 AM).
-* **Deterministic Ground Truth Verification**:
-  1. **SQLite Database**: Table `strategy_buy_snapshots` is checked for `week_start_date = today_str`. If `entry_status` is `FILLED`, `PAPER_ENTRY`, or `COMPLETED`, entry is strictly aborted.
-  2. **Broker Order Book**: `fetch_normalized_orders()` scans for existing BUY orders tagged `TUE-BUY` or `THU-BUY` with status `complete`, `filled`, `open`, or `trigger pending`. If present, entry is strictly aborted.
-  3. **Broker Portfolio Exposure**: `fetch_broker_positions()` verifies net long quantities. If either `call_net > 0` or `put_net > 0`, entry is strictly aborted.
-* **No Redis Flag Workarounds**: The old practice of flipping `LIVE_BUY_TRIGGER_* = false` on order fill and using a 10:15 / 15:45 cron (`reset_daily_buy_triggers.py`) to re-arm is **permanently eliminated**. `LIVE_BUY_TRIGGER_*` stays statically `true` in Redis/.env.
+### Rule 1: 1-Minute Delta-Neutral (`±0.02`) BUY Entry & Zero Duplicate Entry
+* **Trigger Principle (Broker-Agnostic)**: Both **Tuesday (5-day)** (`weekly_option_collector.py --delta-entry`) and **Thursday (3-day)** (`thursday_option_collector.py --delta-entry`) tracks evaluate `/home/ubuntu/sqlite/signals_data_<YYYY>_<MM>.db` (`INDEX#NIFTY50`, `option_chain_surface`) every **1 minute** from **09:30 to 10:45 IST** on their cycle start days (`Tue` or holiday-shifted `Wed`; `Thu` or holiday-shifted `Fri`), ignoring stale rows (`> 180s` old).
+  - Strikes are fixed **ITM1** (`common.expiry.itm1_strikes`: CE strictly below spot, PE strictly above spot).
+  - Paired MARKET BUY executes via `get_broker_for_track()` (Upstox, AngelOne, or Kotak) on the **first 1-minute tick** where:
+    $$|\text{CE\_delta} + \text{PE\_delta}| \le 0.02$$
+  - **Strict Cutoff**: If `±0.02` is never reached by **10:45 IST**, the cycle is marked `SKIPPED_DELTA_WINDOW` (`status="closed"`) and **no trade or mid-week fallback** occurs that week.
+* **5-Layer Duplicate-BUY Idempotency Barrier**: Once a paired BUY order (or rollback/skip) is recorded, subsequent 1-minute or 30-minute cron ticks will **never** place another BUY order:
+  1. **OS File Lock (`flock -n`)** per track on 1-minute crons.
+  2. **Redis Broker Lock (`broker_execution_lock`)** across processes sharing a broker.
+  3. **Active JSON Snapshot Check** (`current_week_buy.json` / `current_thursday_buy.json`) + **Atomic SQLite `PENDING_SUBMIT` Slot Reservation (`BEGIN IMMEDIATE` in `strategy_buy_snapshots`)** before order submission.
+  4. **Broker Order Book & Position Check** (`check_duplicate_entry_guard()`: scans `TUE-BUY` / `THU-BUY` orders and net holdings).
+  5. **30-Min Cron Isolation**: Default 30-minute collector crons automatically run in `monitor_only` mode when `DELTA_NEUTRAL_ENTRY_ENABLED=true`, handling post-BUY Alpha FSM/telemetry only.
+* **No Redis Flag Workarounds**: `LIVE_BUY_TRIGGER_*` stays statically `true` in Redis/.env (never auto-disarmed; `reset_daily_buy_triggers.py` permanently eliminated).
 
 ---
 
@@ -91,10 +97,12 @@
 
 ```mermaid
 flowchart TD
-    Start(["09:32 AM / Iterative Tick"]) --> B1{"Check 1: Paired BUY Idempotency<br/>(Local DB / Order Book / Net Pos)"}
+    Start(["Start Day 09:30-10:45 IST (1-Min Scan)"]) --> B1{"Check 1: Cycle Idempotency<br/>(Snapshot / PENDING_SUBMIT / Order Book / Net Pos)"}
     
-    B1 -->|Already Entered or Open Pos| SkipBuy["ABORT BUY: Cycle already active/entered"]
-    B1 -->|Clean & LIVE_BUY_TRIGGER=true| ExecBuy["Execute Paired BUY (09:32 AM)<br/>Save strategy_buy_snapshots<br/>NO Redis Exit Keys Created"]
+    B1 -->|Already Entered, Closed, or Open Pos| SkipBuy["ABORT BUY: Cycle already entered/closed"]
+    B1 -->|Clean & LIVE_BUY_TRIGGER=true| DeltaCheck{"ITM1 |CE_delta + PE_delta| <= 0.02<br/>in signals_data_YYYY_MM.db?"}
+    DeltaCheck -->|"No (Skip Minute; Cutoff >10:45 = SKIPPED_DELTA_WINDOW)"| SkipBuy
+    DeltaCheck -->|Yes| ExecBuy["Execute Paired BUY via Track Broker<br/>Reserve PENDING_SUBMIT -> Save strategy_buy_snapshots<br/>NO Redis Exit Keys Created"]
     
     SkipBuy --> Loop["Continuous Tick Loop (Collector / Monitor)"]
     ExecBuy --> Loop
@@ -153,8 +161,9 @@ flowchart TD
 
 | Component | Responsibility | Order Placement Ability |
 |---|---|---|
-| **`weekly_option_collector.py` / `thursday_option_collector.py`** | Performs paired BUY at 09:32 AM with strict DB & broker idempotency checks; runs broker auto-reconciliation; runs Alpha FSM tick evaluations. | Places **BUY** orders only (at 09:32 AM). Never places SELL orders directly. |
-| **`common/entry_order_manager.py`** | Enforces `check_duplicate_entry_guard()` across SQLite `strategy_buy_snapshots`, broker order book tags, and broker net positions. | None (Guard only). |
+| **`weekly_option_collector.py` / `thursday_option_collector.py`** | Performs 1-min `--delta-entry` paired BUY (`09:30-10:45 IST` when ITM1 `\|ce_delta + pe_delta\| <= 0.02` in `signals_data_*.db`) under 5-layer idempotency; runs 30-min `monitor_only` broker reconciliation & Alpha FSM tick evaluations. | Places **BUY** orders only (via `--delta-entry` when matched). Never places SELL orders directly. |
+| **`common/delta_neutral_entry.py`** | Broker-agnostic ITM1 delta-neutral evaluator reading `signals_data_<YYYY>_<MM>.db` (`180s` max age, `09:30-10:45 IST` window, `±0.02` threshold, `SKIPPED_DELTA_WINDOW` cutoff closeout). | None (Entry signal evaluator). |
+| **`common/entry_order_manager.py`** | Enforces `check_duplicate_entry_guard()` and atomic `reserve_cycle_entry_slot()` (`BEGIN IMMEDIATE` `PENDING_SUBMIT` lock) across SQLite `strategy_buy_snapshots`, broker order book tags, and broker net positions. | None (Guard only). |
 | **`common/fsm_strategy.py`** | Pure decision engine. Evaluates tick prices against dynamic trailing stop, salvage, harvest, and pivot zones. Updates FSM state. | None (Emits state transitions only). |
 | **`common/profit_monitor.py`** | Monitors combined strangle profit against +20% threshold. If reached while both legs are active, initiates full strangle closure. | Authorizes exit in Redis; delegates actual order execution to exit manager. |
 | **`scripts/auto_record_manual_exit.py`** | Ground truth position reconciler. Detects operator manual broker fills, updates SQLite DB to `MANUAL_CLOSED`, purges Redis authorization and trailing keys. | None (Reconciler only; never places orders). |
@@ -167,7 +176,7 @@ flowchart TD
 
 The current codebase has been verified against all 6 rules:
 
-1. **Rule 1 (BUY Idempotency)**: Verified in `common/entry_order_manager.py:check_duplicate_entry_guard()` and `strategies/weekly_option_collector.py:515-590`. Verified by unit tests in `tests/test_daily_buy_triggers_and_idempotency.py`.
+1. **Rule 1 (Delta-Neutral BUY & Idempotency)**: Verified in `common/delta_neutral_entry.py`, `common/entry_order_manager.py` (`check_duplicate_entry_guard()` & `reserve_cycle_entry_slot()`), `strategies/weekly_option_collector.py`, and `strategies/thursday_option_collector.py`. Verified by unit tests in `tests/test_delta_neutral_entry.py` and `tests/test_daily_buy_triggers_and_idempotency.py`.
 2. **Rule 2 (Three-Tier Exit Hierarchy)**: Verified in `scripts/cycle_pl_monitor.py` (Tier 0 opening volatility rules + Tier 1 combined square-off), `common/profit_monitor.py` (20% strangle lock with `defer_opening_window`), `common/calendar_utils.py:is_opening_volatility_window_ist()`, and `common/fsm_strategy.py` (Tier 2 Alpha FSM leg exits). Verified by unit tests in `tests/test_cycle_pl_monitor.py`, `tests/test_profit_target_exit.py`, and `tests/test_calendar_utils.py`.
 3. **Rule 3 (Absolute Exit Authorization Gating)**: Verified in `scripts/Tuesday-Fno-Exit-Orders-V1.py` and `scripts/Thursday-Fno-Exit-Orders-V1.py` (including opening-window deferral guard). Unauthorized legs receive `authorization_skipped`. Pre-authorizations in `register_manual_entry.py` are removed.
 4. **Rule 4 (Pivot Advisory)**: Verified in `common/fsm_strategy.py:258` (`pivot_accel_enabled: bool = False`) and `config.py`. Shadow telemetry active; live acceleration only if explicitly enabled. Verified by unit tests in `tests/test_fsm_pivot_acceleration.py`.

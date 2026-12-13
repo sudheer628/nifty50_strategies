@@ -30,7 +30,7 @@ This strategy:
 - Automated post-market weekly close orchestration and HTML/chart reporting
 
 - **Broker-Segregated Live F&O Trailing Stop-Loss Order Execution**: Dedicated exit managers (`Tuesday-Fno-Exit-Orders-V1.py` on Upstox and `Thursday-Fno-Exit-Orders-V1.py` on the Thursday broker, currently Upstox via `THURSDAY_BROKER`) managing Stop-Loss Market (SL-M) orders, triggered strictly when Alpha FSM exit signals trigger in `sentinel-hermes`
-- **Deterministic Paired MARKET BUY Strategy Entry (Zero Flag Toggling)**: Collectors (`weekly_option_collector.py` for Tuesday, `thursday_option_collector.py` for Thursday) execute paired MARKET BUY orders at strategy start (09:32 AM). Idempotency is strictly enforced by checking ground truth: local SQLite DB (`strategy_buy_snapshots`), Upstox order book (`TUE-BUY` / `THU-BUY`), and broker net positions. Never repeats at 10:02 AM or later cron iterations without any volatile flag auto-disarming.
+- **1-Minute Broker-Agnostic Delta-Neutral Paired MARKET BUY Entry**: Both `weekly_option_collector.py --delta-entry` (Tuesday) and `thursday_option_collector.py --delta-entry` (Thursday) scan `/home/ubuntu/sqlite/signals_data_<YYYY>_<MM>.db` every 1 minute (`09:30–10:45 IST`) and trigger paired BUY orders across any configured broker (`Upstox`, `AngelOne`, `Kotak Neo`) as soon as ITM1 `|ce_delta + pe_delta| <= 0.02`. Idempotency is strictly enforced via 5-layer locking (`flock`, `broker_execution_lock`, atomic `PENDING_SUBMIT` SQLite slot reservation, `strategy_buy_snapshots`, broker order book `TUE-BUY`/`THU-BUY`, and net positions). Unmatched cycles close as `SKIPPED_DELTA_WINDOW` after `10:45 IST`. Existing 30-min collector crons automatically run in `monitor_only` mode (`DELTA_NEUTRAL_ENTRY_ENABLED=true`).
 - **Architecture & Decision Flow Documentation**: See [`docs/CYCLE_EXIT_ARCHITECTURE_AND_DECISION_TREE.md`](docs/CYCLE_EXIT_ARCHITECTURE_AND_DECISION_TREE.md) for the complete decision tree, 20% strangle lock vs Alpha FSM hierarchy, manual operator square-off reconciliation, and critical architectural governance rules.
 - **Broker-Segregated Live F&O Trailing Stop-Loss Order Execution**: Dedicated exit managers (`Tuesday-Fno-Exit-Orders-V1.py` on Upstox and `Thursday-Fno-Exit-Orders-V1.py` on Upstox) managing market exits triggered strictly when Alpha FSM or the 20% strangle profit target authorizes them in Redis.
 - **Broker Manual-Exit Auto-Reconciliation & Manual Exit Tracking**: Automatically synchronizes trader manual square-offs performed on broker apps into `MANUAL_CLOSED` FSM states via `scripts/auto_record_manual_exit.py` (and CLI `scripts/mark_manual_exit.py`), purges Redis keys, updates unified store/MongoDB, marks cycles closed when all legs terminate, and disarms exit gates (`ORDERS_LIVE_* = 0`). Suppresses false Alpha exit alerts in `sentinel-hermes`.
@@ -972,20 +972,17 @@ All runtime execution gates, sizing, and order mode switches are controlled **ex
 
 ```bash
 # --- 1. Tuesday Master Track Controls ---
-redis-cli SET LIVE_BUY_TRIGGER_TUESDAY true      # Arm Tuesday paired BUY entry (09:31 IST; auto-disarms on fill)
+redis-cli SET LIVE_BUY_TRIGGER_TUESDAY true      # Arm Tuesday paired BUY entry (stays statically true; 1-min delta check 09:30-10:45 IST)
 redis-cli SET LIVE_EXIT_TRIGGER_TUESDAY true     # Enable live automated EXIT manager
-redis-cli SET EXIT_IMMEDIATELY_TUESDAY true      # Force immediate MARKET exits (skip trailing SL-M)
-redis-cli SET ORDERS_LIVE_TUE 1                  # Manually activate exit gate (set to 0 to idle)
+redis-cli SET ORDERS_LIVE_TUE 1                  # Exit gate (set automatically on FSM/20% exit trigger)
 
 # --- 2. Thursday 3-Day Track Controls ---
-redis-cli SET LIVE_BUY_TRIGGER_THURSDAY true     # Arm Thursday paired BUY entry (09:32 IST; auto-disarms on fill)
+redis-cli SET LIVE_BUY_TRIGGER_THURSDAY true     # Arm Thursday paired BUY entry (stays statically true; 1-min delta check 09:30-10:45 IST)
 redis-cli SET LIVE_EXIT_TRIGGER_THURSDAY true    # Enable live automated Thursday EXIT manager
-redis-cli SET EXIT_IMMEDIATELY_THURSDAY true     # Force immediate MARKET exits on Thursday
-redis-cli SET ORDERS_LIVE_THU 1                  # Manually activate Thursday exit gate
+redis-cli SET ORDERS_LIVE_THU 1                  # Exit gate (set automatically on FSM/20% exit trigger)
 
 # --- 3. Inspect Runtime Status Across Cycles ---
-redis-cli MGET LIVE_BUY_TRIGGER_TUESDAY LIVE_BUY_TRIGGER_THURSDAY
-redis-cli MGET LIVE_EXIT_TRIGGER_TUESDAY LIVE_EXIT_TRIGGER_THURSDAY EXIT_IMMEDIATELY_TUESDAY EXIT_IMMEDIATELY_THURSDAY ORDERS_LIVE_TUE ORDERS_LIVE_THU
+redis-cli MGET LIVE_BUY_TRIGGER_TUESDAY LIVE_BUY_TRIGGER_THURSDAY LIVE_EXIT_TRIGGER_TUESDAY LIVE_EXIT_TRIGGER_THURSDAY ORDERS_LIVE_TUE ORDERS_LIVE_THU
 ```
 
 - **Clean Decoupling**: Deleting these dynamic execution keys from `.env` guarantees that runtime behavior is managed dynamically from Redis without modifying files on disk or restarting cron jobs.
@@ -1000,7 +997,11 @@ All production crontab schedules execute in **UTC** on AWS EC2:
 # ============================================================================
 # PROJECT D: Nifty50 Strategy runner
 # ============================================================================
-# Runs every 30 mins during market hours at :01 and :31 (09:31 to 15:31 IST = 04:01 to 10:01 UTC)
+# Tuesday 5-Day 1-Min Delta-Neutral BUY Scanner (09:30-10:46 IST on Tue & holiday-shifted Wed)
+* 4 * * 2,3 cd /home/ubuntu/nifty50_strategies && /usr/bin/flock -n /tmp/tue_delta_buy.lock .venv/bin/python strategies/weekly_option_collector.py --delta-entry >> /home/ubuntu/logs/nifty50_strategies_tue_delta_buy_$(date +\%F).log 2>&1
+0-16 5 * * 2,3 cd /home/ubuntu/nifty50_strategies && /usr/bin/flock -n /tmp/tue_delta_buy.lock .venv/bin/python strategies/weekly_option_collector.py --delta-entry >> /home/ubuntu/logs/nifty50_strategies_tue_delta_buy_$(date +\%F).log 2>&1
+
+# Runs every 30 mins during market hours at :01 and :31 (monitor-only under DELTA_NEUTRAL_ENTRY_ENABLED=true)
 1 4-10 * * 1-5 cd ~/nifty50_strategies && .venv/bin/python strategies/weekly_option_collector.py >> /home/ubuntu/logs/nifty50_strategies_options_strategy_$(date +\%F).log 2>&1
 31 4-9 * * 1-5 cd ~/nifty50_strategies && .venv/bin/python strategies/weekly_option_collector.py >> /home/ubuntu/logs/nifty50_strategies_options_strategy_$(date +\%F).log 2>&1
 
@@ -1023,9 +1024,13 @@ All production crontab schedules execute in **UTC** on AWS EC2:
 # ==============================================================================
 # 3-DAY THURSDAY PARALLEL STRATEGY (Thursday -> Monday Expiry)
 # ==============================================================================
-# 1. Thu, Fri, Mon 09:32-15:32 IST (04:02-10:02 UTC) - 30-min Collector (:02 & :32 IST)
-# (Automatically locks fresh cycle on Thursday 09:32 IST and collects ongoing ticks)
-2,32 4-10 * * 1,4,5 cd /home/ubuntu/nifty50_strategies && .venv/bin/python strategies/thursday_option_collector.py >> /home/ubuntu/logs/nifty50_strategies_thursday_collector_$(date +\%F).log 2>&1
+# Thursday 3-Day 1-Min Delta-Neutral BUY Scanner (09:30-10:46 IST on Thu & holiday-shifted Fri)
+* 4 * * 4,5 cd /home/ubuntu/nifty50_strategies && /usr/bin/flock -n /tmp/thu_delta_buy.lock .venv/bin/python strategies/thursday_option_collector.py --delta-entry >> /home/ubuntu/logs/nifty50_strategies_thu_delta_buy_$(date +\%F).log 2>&1
+0-16 5 * * 4,5 cd /home/ubuntu/nifty50_strategies && /usr/bin/flock -n /tmp/thu_delta_buy.lock .venv/bin/python strategies/thursday_option_collector.py --delta-entry >> /home/ubuntu/logs/nifty50_strategies_thu_delta_buy_$(date +\%F).log 2>&1
+
+# 1. Thu, Fri, Mon 09:32-15:32 IST (04:02-10:02 UTC) - 30-min Collector (:02 & :32 IST, monitor-only)
+2 4-10 * * 1,4,5 cd /home/ubuntu/nifty50_strategies && .venv/bin/python strategies/thursday_option_collector.py >> /home/ubuntu/logs/nifty50_strategies_thursday_collector_$(date +\%F).log 2>&1
+32 4-9 * * 1,4,5 cd /home/ubuntu/nifty50_strategies && .venv/bin/python strategies/thursday_option_collector.py >> /home/ubuntu/logs/nifty50_strategies_thursday_collector_$(date +\%F).log 2>&1
 
 # 2. Thu, Fri, Mon 09:47-15:17 IST (04:17-09:47 UTC) - 15-min Peak Monitor (:17 & :47 IST)
 17,47 4-9 * * 1,4,5 cd /home/ubuntu/nifty50_strategies && .venv/bin/python strategies/peak_profit_monitor.py --track thursday >> /home/ubuntu/logs/nifty50_strategies_thursday_peak_monitor_$(date +\%F).log 2>&1

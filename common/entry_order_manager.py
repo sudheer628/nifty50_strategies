@@ -56,9 +56,25 @@ ORDER_ALERT_OUTBOX_DB_PATH = os.getenv(
 
 TERMINAL_ENTRY_ABORT_STATUSES = (
     "SKIPPED_INSUFFICIENT_FUNDS",
+    "SKIPPED_DELTA_WINDOW",
+    "PENDING_SUBMIT",
     "FAILED_ROLLED_BACK",
     "UNWIND_FAILED",
     "PREFLIGHT_FAILED",
+    "AUTH_FAILED",
+    "FAILED",
+    "ABORTED",
+)
+
+DUPLICATE_BLOCKING_ENTRY_STATUSES = (
+    "FILLED",
+    "PAPER_ENTRY",
+    "COMPLETED",
+    "PENDING_SUBMIT",
+    "FAILED_ROLLED_BACK",
+    "UNWIND_FAILED",
+    "SKIPPED_DELTA_WINDOW",
+    "SKIPPED_INSUFFICIENT_FUNDS",
     "AUTH_FAILED",
     "FAILED",
     "ABORTED",
@@ -858,16 +874,21 @@ def check_duplicate_entry_guard(
         (is_duplicate: bool, reason: str)
     """
     # 1. Check local SQLite DB
-    if db_path and os.path.exists(db_path):
+    if db_path and db_path != ":memory:" and os.path.exists(db_path):
         try:
             import sqlite3
-            with sqlite3.connect(db_path) as conn:
-                row = conn.execute(
+            with sqlite3.connect(db_path, timeout=10.0) as conn:
+                rows = conn.execute(
                     "SELECT cycle_id, entry_status FROM strategy_buy_snapshots WHERE week_start_date = ?",
                     (start_date_str,)
-                ).fetchone()
-                if row and str(row[1]).upper() in ("FILLED", "PAPER_ENTRY", "COMPLETED"):
-                    return True, f"Local SQLite DB ({db_path}) already contains entered cycle for week_start={start_date_str} (cycle_id={row[0]}, entry_status={row[1]})"
+                ).fetchall()
+                for row in rows:
+                    st_up = str(row[1] or "").upper()
+                    if st_up in DUPLICATE_BLOCKING_ENTRY_STATUSES:
+                        return True, (
+                            f"Local SQLite DB ({db_path}) already contains cycle/lock for "
+                            f"week_start={start_date_str} (cycle_id={row[0]}, entry_status={row[1]})"
+                        )
         except Exception as exc:
             logger.warning("[check_duplicate_entry_guard] SQLite check failed: %s", exc)
 
@@ -901,6 +922,76 @@ def check_duplicate_entry_guard(
         logger.warning("[check_duplicate_entry_guard] Broker positions check failed: %s", exc)
 
     return False, "Clean: no duplicate entry detected"
+
+
+def reserve_cycle_entry_slot(
+    db_path: Optional[str],
+    strategy_name: str,
+    cycle_id: str,
+    week_start_date: str,
+    expiry_date: str,
+) -> Tuple[bool, str]:
+    """
+    Atomically reserve today's cycle entry slot in SQLite `strategy_buy_snapshots`
+    using ``BEGIN IMMEDIATE`` + ``PENDING_SUBMIT`` before any broker BUY order is sent.
+
+    Guarantees at most one process can submit a BUY for a given week_start_date / cycle_id
+    even under concurrent 1-min and 30-min cron runs.
+    A previous ``PREFLIGHT_FAILED`` row (rejected before order submission) may be reclaimed.
+    """
+    if not db_path or db_path == ":memory:" or not os.path.exists(db_path):
+        return True, "No file DB available; skipping SQLite slot reservation"
+
+    import sqlite3
+    conn = sqlite3.connect(db_path, timeout=10.0, isolation_level=None)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='strategy_buy_snapshots'"
+        ).fetchone()
+        if not table_exists:
+            conn.execute("ROLLBACK")
+            return True, "strategy_buy_snapshots table absent; skipping slot reservation"
+
+        existing = conn.execute(
+            "SELECT cycle_id, entry_status FROM strategy_buy_snapshots "
+            "WHERE strategy_name = ? AND (cycle_id = ? OR week_start_date = ?)",
+            (strategy_name, cycle_id, week_start_date),
+        ).fetchone()
+
+        if existing:
+            ex_cid, ex_status = str(existing[0] or ""), str(existing[1] or "").upper()
+            if ex_status == "PREFLIGHT_FAILED":
+                cur = conn.execute(
+                    "UPDATE strategy_buy_snapshots SET entry_status = 'PENDING_SUBMIT', captured_at = ? "
+                    "WHERE strategy_name = ? AND cycle_id = ? AND entry_status = 'PREFLIGHT_FAILED'",
+                    (int(time.time()), strategy_name, ex_cid),
+                )
+                if cur.rowcount == 1:
+                    conn.execute("COMMIT")
+                    return True, f"Re-claimed PREFLIGHT_FAILED slot ({ex_cid})"
+            conn.execute("ROLLBACK")
+            return False, f"SQLite entry slot already claimed for {week_start_date} (cycle_id={ex_cid}, entry_status={ex_status})"
+
+        conn.execute(
+            """
+            INSERT INTO strategy_buy_snapshots (
+                strategy_name, cycle_id, week_start_date, expiry_date, captured_at, entry_status
+            ) VALUES (?, ?, ?, ?, ?, 'PENDING_SUBMIT')
+            """,
+            (strategy_name, cycle_id, week_start_date, expiry_date, int(time.time())),
+        )
+        conn.execute("COMMIT")
+        return True, f"Reserved PENDING_SUBMIT slot for {cycle_id}"
+    except Exception as exc:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        logger.warning("[reserve_cycle_entry_slot] SQLite slot reservation failed (%s)", exc)
+        return False, f"SQLite slot reservation error: {exc}"
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------

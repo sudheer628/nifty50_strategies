@@ -275,7 +275,14 @@ def _build_record(
     return record
 
 
-def collect_once(force_static: bool = False, force_entry: bool = False, dry_run: bool = False, execute_buy: Optional[bool] = None) -> bool:
+def collect_once(
+    force_static: bool = False,
+    force_entry: bool = False,
+    dry_run: bool = False,
+    execute_buy: Optional[bool] = None,
+    monitor_only: bool = False,
+    delta_snapshot: Optional[Dict[str, Any]] = None,
+) -> bool:
     """
     Perform one hourly data collection cycle.
 
@@ -334,6 +341,13 @@ def collect_once(force_static: bool = False, force_entry: bool = False, dry_run:
             return True
     active_cycle = _active_cycle(active, today, is_start_day=is_first_run_of_week)
 
+    if monitor_only and not active_cycle:
+        logger.info(
+            "[Tuesday Track] No active cycle yet and monitor_only=True "
+            "(awaiting --delta-entry trigger); skipping fresh entry and midweek fallback."
+        )
+        return True
+
     # ------------------------------------------------------------------
     # Determine expiry, strikes, and spot data
     # ------------------------------------------------------------------
@@ -379,91 +393,124 @@ def collect_once(force_static: bool = False, force_entry: bool = False, dry_run:
     else:
         d_to_exp = max(0.1, float((expiry_date - today).days))
 
-        # Smart Entry Gate (Eliminating the blind 09:31 AM IV crush trap)
-        if is_first_run_of_week:
-            gate_res = evaluate_entry_gate(
-                reference_ltp=nifty_ltp,
-                sqlite_dir=SQLITE_DIR,
-                force=force_entry,
-                nifty_open=nifty_open,
-                nifty_prev_close=nifty_prev_close,
+        if delta_snapshot is not None:
+            # Delta-neutral trigger already verified |ce_delta + pe_delta| <= threshold;
+            # replace Smart Entry Gate timing and use the delta-matched ITM1 strikes.
+            gate_dict = {
+                "status": "DELTA_NEUTRAL_TRIGGERED",
+                "should_enter": True,
+                "defer_reason": "None",
+                "delta_sum": delta_snapshot.get("delta_sum"),
+                "call_delta": delta_snapshot.get("call_delta"),
+                "put_delta": delta_snapshot.get("put_delta"),
+                "signals_source": delta_snapshot.get("source"),
+            }
+            put_strike = int(delta_snapshot["put_strike"])
+            call_strike = int(delta_snapshot["call_strike"])
+            static_put_strike, static_call_strike = put_strike, call_strike
+            selection_mode = "ITM1_DELTA_NEUTRAL"
+            selection_rationale = (
+                f"Delta-neutral ITM1 trigger ({delta_snapshot.get('source')}): "
+                f"CE={delta_snapshot.get('call_delta'):+.4f} + PE={delta_snapshot.get('put_delta'):+.4f} "
+                f"= {delta_snapshot.get('delta_sum'):+.4f}"
             )
-            if not gate_res.should_enter:
-                logger.info("=" * 60)
-                logger.info("  [SMART ENTRY GATE DEFERRED] Status: %s", gate_res.status)
-                logger.info("  Reason: %s", gate_res.defer_reason)
-                logger.info(
-                    "  Metrics: IV Slope=%s | VWAP Dist=%s%% | ADX=%s | Range=%s pts",
-                    f"{gate_res.iv_slope:+.2f}" if gate_res.iv_slope is not None else "N/A",
-                    f"{gate_res.vwap_distance:+.3f}" if gate_res.vwap_distance is not None else "N/A",
-                    f"{gate_res.adx_14:.1f}" if gate_res.adx_14 is not None else "N/A",
-                    f"{gate_res.opening_range:.1f}" if gate_res.opening_range is not None else "N/A"
+            composite_score = 0.0
+            directional_bias = "N/A"
+            target_call_delta = float(delta_snapshot["call_delta"])
+            target_put_delta = float(delta_snapshot["put_delta"])
+            logger.info(
+                "[Tuesday Track] Delta-neutral strikes from %s (spot=%.2f): PUT=%d (Delta=%+.4f) CALL=%d (Delta=%+.4f) Sum=%+.4f",
+                delta_snapshot.get("source"),
+                float(delta_snapshot.get("spot_ltp") or nifty_ltp),
+                put_strike, target_put_delta, call_strike, target_call_delta, float(delta_snapshot.get("delta_sum", 0.0)),
+            )
+        else:
+            # Smart Entry Gate (Eliminating the blind 09:31 AM IV crush trap)
+            if is_first_run_of_week:
+                gate_res = evaluate_entry_gate(
+                    reference_ltp=nifty_ltp,
+                    sqlite_dir=SQLITE_DIR,
+                    force=force_entry,
+                    nifty_open=nifty_open,
+                    nifty_prev_close=nifty_prev_close,
                 )
-                logger.info("  Holding execution until next scheduled collection tick (10:01 / 10:31 IST).")
-                logger.info("=" * 60)
-
-                # Counterfactual Shadow Entry: Record hypothetical entry prices for training & benchmarking
-                try:
-                    hyp_put, hyp_call = itm1_strikes(nifty_ltp, step=ITM1_STRIKE_STEP)
-                    hyp_mode = SELECTION_MODE_ITM1
-                    hyp_comp_score = 0.0
-                    hyp_dir_bias = "N/A"
-                    hyp_c_delta = _estimate_itm1_delta(nifty_ltp, hyp_call, d_to_exp, is_call=True)
-                    hyp_p_delta = _estimate_itm1_delta(nifty_ltp, hyp_put, d_to_exp, is_call=False)
-                    hyp_chain = get_nifty_option_chain(expiry_angelone, hyp_call, hyp_put)
-                    hyp_call_ltp = (hyp_chain.get("call") or {}).get("ltp")
-                    hyp_put_ltp = (hyp_chain.get("put") or {}).get("ltp")
-
-                    shadow_db = _ensure_db(week_start, expiry_date)
-                    shadow_record = {
-                        "timestamp": _now_utc_ts(),
-                        "trade_date": today_str,
-                        "nifty_spot": nifty_ltp,
-                        "gate_status": gate_res.status,
-                        "defer_reason": gate_res.defer_reason,
-                        "iv_slope": gate_res.iv_slope,
-                        "vwap_distance": gate_res.vwap_distance,
-                        "adx_14": gate_res.adx_14,
-                        "opening_range": gate_res.opening_range,
-                        "hypothetical_call_strike": hyp_call,
-                        "hypothetical_put_strike": hyp_put,
-                        "hypothetical_call_ltp": hyp_call_ltp,
-                        "hypothetical_put_ltp": hyp_put_ltp,
-                        "selection_mode": hyp_mode,
-                        "composite_direction_score": hyp_comp_score,
-                        "directional_bias": hyp_dir_bias,
-                        "target_call_delta": hyp_c_delta,
-                        "target_put_delta": hyp_p_delta,
-                        "atm_straddle_ratio": gate_res.atm_straddle_ratio,
-                        "overnight_gap_pct": gate_res.overnight_gap_pct,
-                    }
-                    insert_gate_deferred_shadow(shadow_db, shadow_record)
+                gate_dict = gate_res.to_dict()
+                if not gate_res.should_enter:
+                    logger.info("=" * 60)
+                    logger.info("  [SMART ENTRY GATE DEFERRED] Status: %s", gate_res.status)
+                    logger.info("  Reason: %s", gate_res.defer_reason)
                     logger.info(
-                        "  [COUNTERFACTUAL SHADOW LOGGED] Hyp CALL %d @ ₹%s | PUT %d @ ₹%s",
-                        hyp_call, f"{hyp_call_ltp:.2f}" if hyp_call_ltp else "N/A",
-                        hyp_put, f"{hyp_put_ltp:.2f}" if hyp_put_ltp else "N/A"
+                        "  Metrics: IV Slope=%s | VWAP Dist=%s%% | ADX=%s | Range=%s pts",
+                        f"{gate_res.iv_slope:+.2f}" if gate_res.iv_slope is not None else "N/A",
+                        f"{gate_res.vwap_distance:+.3f}" if gate_res.vwap_distance is not None else "N/A",
+                        f"{gate_res.adx_14:.1f}" if gate_res.adx_14 is not None else "N/A",
+                        f"{gate_res.opening_range:.1f}" if gate_res.opening_range is not None else "N/A"
                     )
-                except Exception as shadow_err:
-                    logger.warning("Failed to record counterfactual gate shadow: %s", shadow_err)
+                    logger.info("  Holding execution until next scheduled collection tick (10:01 / 10:31 IST).")
+                    logger.info("=" * 60)
 
-                return True
+                    # Counterfactual Shadow Entry: Record hypothetical entry prices for training & benchmarking
+                    try:
+                        hyp_put, hyp_call = itm1_strikes(nifty_ltp, step=ITM1_STRIKE_STEP)
+                        hyp_mode = SELECTION_MODE_ITM1
+                        hyp_comp_score = 0.0
+                        hyp_dir_bias = "N/A"
+                        hyp_c_delta = _estimate_itm1_delta(nifty_ltp, hyp_call, d_to_exp, is_call=True)
+                        hyp_p_delta = _estimate_itm1_delta(nifty_ltp, hyp_put, d_to_exp, is_call=False)
+                        hyp_chain = get_nifty_option_chain(expiry_angelone, hyp_call, hyp_put)
+                        hyp_call_ltp = (hyp_chain.get("call") or {}).get("ltp")
+                        hyp_put_ltp = (hyp_chain.get("put") or {}).get("ltp")
 
-        # Fixed ITM1 strike selection (deterministic; no AI / delta-scan)
-        put_strike, call_strike = itm1_strikes(nifty_ltp, step=ITM1_STRIKE_STEP)
-        static_put_strike, static_call_strike = put_strike, call_strike
-        selection_mode = SELECTION_MODE_ITM1
-        selection_rationale = (
-            f"Fixed ITM1 ({ITM1_STRIKE_STEP}-pt grid): CALL = nearest strike below spot, "
-            "PUT = nearest strike above spot. No AI inference."
-        )
-        composite_score = 0.0
-        directional_bias = "N/A"
-        target_call_delta = _estimate_itm1_delta(nifty_ltp, call_strike, d_to_exp, is_call=True)
-        target_put_delta = _estimate_itm1_delta(nifty_ltp, put_strike, d_to_exp, is_call=False)
-        logger.info(
-            "Selected strikes from LTP %.2f [%s]: PUT=%d (Est.Delta=%.2f)  CALL=%d (Est.Delta=%.2f)",
-            nifty_ltp, selection_mode, put_strike, target_put_delta, call_strike, target_call_delta,
-        )
+                        shadow_db = _ensure_db(week_start, expiry_date)
+                        shadow_record = {
+                            "timestamp": _now_utc_ts(),
+                            "trade_date": today_str,
+                            "nifty_spot": nifty_ltp,
+                            "gate_status": gate_res.status,
+                            "defer_reason": gate_res.defer_reason,
+                            "iv_slope": gate_res.iv_slope,
+                            "vwap_distance": gate_res.vwap_distance,
+                            "adx_14": gate_res.adx_14,
+                            "opening_range": gate_res.opening_range,
+                            "hypothetical_call_strike": hyp_call,
+                            "hypothetical_put_strike": hyp_put,
+                            "hypothetical_call_ltp": hyp_call_ltp,
+                            "hypothetical_put_ltp": hyp_put_ltp,
+                            "selection_mode": hyp_mode,
+                            "composite_direction_score": hyp_comp_score,
+                            "directional_bias": hyp_dir_bias,
+                            "target_call_delta": hyp_c_delta,
+                            "target_put_delta": hyp_p_delta,
+                            "atm_straddle_ratio": gate_res.atm_straddle_ratio,
+                            "overnight_gap_pct": gate_res.overnight_gap_pct,
+                        }
+                        insert_gate_deferred_shadow(shadow_db, shadow_record)
+                        logger.info(
+                            "  [COUNTERFACTUAL SHADOW LOGGED] Hyp CALL %d @ ₹%s | PUT %d @ ₹%s",
+                            hyp_call, f"{hyp_call_ltp:.2f}" if hyp_call_ltp else "N/A",
+                            hyp_put, f"{hyp_put_ltp:.2f}" if hyp_put_ltp else "N/A"
+                        )
+                    except Exception as shadow_err:
+                        logger.warning("Failed to record counterfactual gate shadow: %s", shadow_err)
+
+                    return True
+
+            # Fixed ITM1 strike selection (deterministic; no AI / delta-scan)
+            put_strike, call_strike = itm1_strikes(nifty_ltp, step=ITM1_STRIKE_STEP)
+            static_put_strike, static_call_strike = put_strike, call_strike
+            selection_mode = SELECTION_MODE_ITM1
+            selection_rationale = (
+                f"Fixed ITM1 ({ITM1_STRIKE_STEP}-pt grid): CALL = nearest strike below spot, "
+                "PUT = nearest strike above spot. No AI inference."
+            )
+            composite_score = 0.0
+            directional_bias = "N/A"
+            target_call_delta = _estimate_itm1_delta(nifty_ltp, call_strike, d_to_exp, is_call=True)
+            target_put_delta = _estimate_itm1_delta(nifty_ltp, put_strike, d_to_exp, is_call=False)
+            logger.info(
+                "Selected strikes from LTP %.2f [%s]: PUT=%d (Est.Delta=%.2f)  CALL=%d (Est.Delta=%.2f)",
+                nifty_ltp, selection_mode, put_strike, target_put_delta, call_strike, target_call_delta,
+            )
 
     option_data = get_nifty_option_chain(
         expiry_angelone, call_strike, put_strike
@@ -545,57 +592,82 @@ def collect_once(force_static: bool = False, force_entry: bool = False, dry_run:
             broker_name = "paper"
 
             if is_live_buy:
-                from config import get_broker_for_track
+                from config import get_broker_for_track, get_entry_qty_for_track
                 track_broker = get_broker_for_track("5day_strategy")
                 from common.entry_order_manager import (
                     check_duplicate_entry_guard,
                     execute_paired_market_buy,
+                    reserve_cycle_entry_slot,
                     resolve_live_buy_contracts,
                 )
-                from config import get_entry_qty_for_track
+                from common.unified_strategy_store import broker_execution_lock
                 qty = 0
-                try:
-                    qty = get_entry_qty_for_track("5day_strategy")
-                    b_token, call_contract, put_contract = resolve_live_buy_contracts(
-                        broker=track_broker,
-                        expiry_angelone=expiry_angelone,
-                        call_strike=call_strike,
-                        put_strike=put_strike,
-                    )
-                    is_dup, dup_reason = check_duplicate_entry_guard(
-                        broker=track_broker,
-                        token=b_token,
-                        tag="TUE-BUY",
-                        start_date_str=start_str,
-                        call_contract=call_contract,
-                        put_contract=put_contract,
-                        db_path=db_path,
-                    )
-                    if is_dup:
-                        logger.info("[Tuesday Track] %s. Aborting duplicate BUY entry.", dup_reason)
+                with broker_execution_lock(track_broker) as lock_acquired:
+                    if not lock_acquired:
+                        logger.warning("[Tuesday Track] Broker execution lock '%s' busy; skipping entry.", track_broker)
                         return True
+                    fresh_active = load_active_snapshot()
+                    if fresh_active and fresh_active.get("week_start_date") == today_str:
+                        fresh_st = fresh_active.get("entry_status")
+                        if fresh_active.get("status") == "closed" or (fresh_st and fresh_st != "PREFLIGHT_FAILED"):
+                            logger.info(
+                                "[Tuesday Track] Snapshot already updated for today (%s, status=%s, entry_status=%s) inside lock. Aborting duplicate BUY.",
+                                today_str, fresh_active.get("status"), fresh_st,
+                            )
+                            return True
+                    try:
+                        qty = get_entry_qty_for_track("5day_strategy")
+                        b_token, call_contract, put_contract = resolve_live_buy_contracts(
+                            broker=track_broker,
+                            expiry_angelone=expiry_angelone,
+                            call_strike=call_strike,
+                            put_strike=put_strike,
+                        )
+                        is_dup, dup_reason = check_duplicate_entry_guard(
+                            broker=track_broker,
+                            token=b_token,
+                            tag="TUE-BUY",
+                            start_date_str=start_str,
+                            call_contract=call_contract,
+                            put_contract=put_contract,
+                            db_path=db_path,
+                        )
+                        if is_dup:
+                            logger.info("[Tuesday Track] %s. Aborting duplicate BUY entry.", dup_reason)
+                            return True
 
-                    buy_res = execute_paired_market_buy(
-                        broker=track_broker,
-                        call_contract=call_contract,
-                        put_contract=put_contract,
-                        quantity=qty,
-                        call_ltp=call_ltp,
-                        put_ltp=put_ltp,
-                        tag="TUE-BUY",
-                        snapshot_baseline=True,
-                    )
-                except Exception as setup_exc:
-                    err_text = str(setup_exc)
-                    status_code = "AUTH_FAILED" if "access token" in err_text.lower() else "PREFLIGHT_FAILED"
-                    buy_res = {
-                        "success": False,
-                        "status": status_code,
-                        "broker": track_broker,
-                        "quantity": qty,
-                        "error": f"{type(setup_exc).__name__}: {err_text}",
-                        "message": f"Pre-entry setup failed: {err_text}",
-                    }
+                        slot_ok, slot_reason = reserve_cycle_entry_slot(
+                            db_path=db_path,
+                            strategy_name=STRATEGY_NAME,
+                            cycle_id=cycle_id,
+                            week_start_date=start_str,
+                            expiry_date=expiry_file,
+                        )
+                        if not slot_ok:
+                            logger.info("[Tuesday Track] %s. Aborting duplicate BUY entry.", slot_reason)
+                            return True
+
+                        buy_res = execute_paired_market_buy(
+                            broker=track_broker,
+                            call_contract=call_contract,
+                            put_contract=put_contract,
+                            quantity=qty,
+                            call_ltp=call_ltp,
+                            put_ltp=put_ltp,
+                            tag="TUE-BUY",
+                            snapshot_baseline=True,
+                        )
+                    except Exception as setup_exc:
+                        err_text = str(setup_exc)
+                        status_code = "AUTH_FAILED" if "access token" in err_text.lower() else "PREFLIGHT_FAILED"
+                        buy_res = {
+                            "success": False,
+                            "status": status_code,
+                            "broker": track_broker,
+                            "quantity": qty,
+                            "error": f"{type(setup_exc).__name__}: {err_text}",
+                            "message": f"Pre-entry setup failed: {err_text}",
+                        }
 
                 if not buy_res.get("success"):
                     entry_status = buy_res.get("status", "FAILED")
@@ -713,7 +785,7 @@ def collect_once(force_static: bool = False, force_entry: bool = False, dry_run:
                 "put_extrinsic": ie["put_extrinsic"],
                 "total_intrinsic": ie["total_intrinsic"],
                 "total_extrinsic": ie["total_extrinsic"],
-                "smart_gate": gate_res.to_dict() if 'gate_res' in locals() else {},
+                "smart_gate": gate_dict if "gate_dict" in locals() else (gate_res.to_dict() if "gate_res" in locals() else {}),
                 "alpha_fsm": init_fsm_state(
                     call_strike=call_strike,
                     put_strike=put_strike,
@@ -1175,6 +1247,47 @@ def collect_once(force_static: bool = False, force_entry: bool = False, dry_run:
 # CLI entry point
 # ---------------------------------------------------------------------------
 
+def run_delta_entry_tick(
+    dry_run: bool = False,
+    simulate_only: bool = False,
+    execute_buy: Optional[bool] = None,
+    force: bool = False,
+    now_ist: Optional[datetime] = None,
+    explicit_spot: Optional[float] = None,
+    redis_client: Any = None,
+    respect_poll_offset: bool = False,
+    signals_db_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run one 1-minute delta-neutral entry evaluation for Tuesday 5-day track."""
+    from common.delta_neutral_entry import run_cycle_delta_entry
+
+    eff_now = (now_ist or _now_ist()).astimezone(IST)
+    today_str = format_expiry_file(eff_now.date())
+    return run_cycle_delta_entry(
+        track_label="Tuesday Track",
+        strategy_name=STRATEGY_NAME,
+        cycle_id=generate_cycle_id(today_str),
+        now_ist=eff_now,
+        is_start_day_fn=is_strategy_start_day,
+        resolve_expiry_fn=get_next_weekly_expiry,
+        build_db_path_fn=build_db_path,
+        collect_once_fn=collect_once,
+        load_snapshot_fn=load_active_snapshot,
+        save_snapshot_fn=save_active_snapshot,
+        init_db_fn=init_db,
+        insert_buy_snapshot_fn=insert_buy_snapshot,
+        check_holiday_fn=check_nse_holiday,
+        dry_run_no_alerts=dry_run,
+        simulate_only=simulate_only,
+        execute_buy=execute_buy,
+        force=force,
+        explicit_spot=explicit_spot,
+        redis_client=redis_client,
+        respect_poll_offset=respect_poll_offset,
+        signals_db_dir=signals_db_dir,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="NIFTY50 Weekly Option Data Collector"
@@ -1220,7 +1333,29 @@ def main():
         action="store_false",
         help="Disable live paired MARKET BUY orders even if LIVE_BUY_TRIGGER_TUESDAY=true",
     )
+    parser.add_argument(
+        "--delta-entry",
+        action="store_true",
+        help="Run 1-minute delta-neutral ITM1 entry check from signals_data_<YYYY>_<MM>.db",
+    )
+    parser.add_argument(
+        "--monitor-only",
+        action="store_true",
+        help="Monitor/collect existing active cycle only; skip fresh entry and midweek fallback",
+    )
     args = parser.parse_args()
+
+    if args.delta_entry:
+        import json as _json
+        res = run_delta_entry_tick(
+            dry_run=args.no_alert,
+            simulate_only=args.dry_run,
+            execute_buy=args.execute_buy,
+            force=args.force,
+            respect_poll_offset=True,
+        )
+        print(_json.dumps(res, indent=2, default=str))
+        return
 
     if args.dry_run:
         today = _today_ist()
@@ -1256,11 +1391,16 @@ def main():
         logger.info("Outside market hours. Use --force to override.")
         return
 
+    from config import DELTA_NEUTRAL_ENTRY_ENABLED, get_config_bool
+    delta_mode = get_config_bool("DELTA_NEUTRAL_ENTRY_ENABLED", DELTA_NEUTRAL_ENTRY_ENABLED)
+    monitor_only = bool(args.monitor_only or (delta_mode and not args.force_entry))
+
     success = collect_once(
         force_static=args.force_static,
         force_entry=args.force_entry,
         dry_run=args.no_alert,
         execute_buy=args.execute_buy,
+        monitor_only=monitor_only,
     )
     if not success:
         logger.error("Collection cycle failed.")
