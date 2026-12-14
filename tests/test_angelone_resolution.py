@@ -444,6 +444,48 @@ class InstrumentResolutionTests(unittest.TestCase):
         clear_token_cache()
         self.assertEqual(angelone_client._get_master_cooldown_remaining(), 0.0)
 
+    @patch("common.angelone_client._get_upstox_option_quotes")
+    @patch("common.angelone_client.build_headers", return_value={"test": "header"})
+    @patch("common.angelone_client.get_instrument_master", return_value=CURRENT_CONTRACTS)
+    @patch("common.angelone_client.requests.post")
+    def test_single_leg_zero_strike_skips_unused_lookup_and_fallback(
+        self, mock_post, _master, _headers, mock_upstox_fb
+    ):
+        response = Mock(status_code=200)
+        response.text = '{"status": true}'
+        response.json.return_value = {
+            "status": True,
+            "data": {"fetched": [{"symbolToken": "41012", "ltp": 88.5}], "unfetched": []},
+        }
+        mock_post.return_value = response
+
+        with patch("common.angelone_client.resolve_option_token", wraps=__import__("common.angelone_client", fromlist=["resolve_option_token"]).resolve_option_token) as spy_resolve:
+            result = get_nifty_option_chain("11AUG2026", 0, 24500)
+
+        self.assertIsNone(result["call"])
+        self.assertEqual(result["put"]["ltp"], 88.5)
+        self.assertEqual(spy_resolve.call_count, 1)
+        self.assertEqual(spy_resolve.call_args.args, ("11AUG2026", 24500, "PE"))
+        mock_upstox_fb.assert_not_called()
+
+    @patch("common.angelone_client._get_upstox_option_quotes", return_value={"put": {"instrument_key": "NSE_FO|41012", "ltp": 91.0}})
+    @patch("common.angelone_client.build_headers", return_value={"test": "header"})
+    @patch("common.angelone_client.get_instrument_master", return_value=CURRENT_CONTRACTS)
+    @patch("common.angelone_client.requests.post")
+    def test_single_leg_zero_strike_still_uses_upstox_fallback_for_active_leg(
+        self, mock_post, _master, _headers, mock_upstox_fb
+    ):
+        response = Mock(status_code=200)
+        response.text = '{"status": true}'
+        response.json.return_value = {"status": True, "data": {"fetched": [], "unfetched": []}}
+        mock_post.return_value = response
+
+        result = get_nifty_option_chain("11AUG2026", 0, 24500)
+        self.assertIsNone(result["call"])
+        self.assertEqual(result["put"]["ltp"], 91.0)
+        self.assertEqual(result["put"]["source"], "upstox_api")
+        mock_upstox_fb.assert_called_once_with("11AUG2026", 0, 24500)
+
 
 if __name__ == "__main__":
     unittest.main()

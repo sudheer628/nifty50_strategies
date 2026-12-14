@@ -924,10 +924,12 @@ def get_nifty_option_chain(
             ``{"call": {ltp, bid, ask, token, ...}, "put": {ltp, bid, ask, token, ...}}``
         Missing keys on failure.
     """
-    call_info = resolve_option_token(expiry_str, call_strike, "CE")
-    put_info = resolve_option_token(expiry_str, put_strike, "PE")
+    call_requested = bool(call_strike and int(call_strike) > 0)
+    put_requested = bool(put_strike and int(put_strike) > 0)
+    call_info = resolve_option_token(expiry_str, call_strike, "CE") if call_requested else None
+    put_info = resolve_option_token(expiry_str, put_strike, "PE") if put_requested else None
     resolved = [info for info in (call_info, put_info) if info]
-    quotes = get_option_ltps(resolved, mode=mode)
+    quotes = get_option_ltps(resolved, mode=mode) if resolved else {}
 
     result = {}
     for key, info in (("call", call_info), ("put", put_info)):
@@ -938,13 +940,13 @@ def get_nifty_option_chain(
         data.update(info)
         result[key] = data
 
-    # Check if Angel One quotes were empty or missing LTPs; fallback to Upstox API
+    # Check if requested Angel One quotes were empty or missing LTPs; fallback to Upstox API
     call_ltp = float((result.get("call") or {}).get("ltp") or 0.0)
     put_ltp = float((result.get("put") or {}).get("ltp") or 0.0)
 
-    if call_ltp <= 0.0 or put_ltp <= 0.0:
+    if (call_requested and call_ltp <= 0.0) or (put_requested and put_ltp <= 0.0):
         upstox_quotes = _get_upstox_option_quotes(expiry_str, call_strike, put_strike)
-        if call_ltp <= 0.0 and "call" in upstox_quotes:
+        if call_requested and call_ltp <= 0.0 and "call" in upstox_quotes:
             if not result.get("call"):
                 result["call"] = {
                     "trading_symbol": f"NIFTY{expiry_str}{call_strike}CE",
@@ -959,7 +961,7 @@ def get_nifty_option_chain(
                 result["call"]["ltp"]
             )
             call_ltp = result["call"]["ltp"]
-        if put_ltp <= 0.0 and "put" in upstox_quotes:
+        if put_requested and put_ltp <= 0.0 and "put" in upstox_quotes:
             if not result.get("put"):
                 result["put"] = {
                     "trading_symbol": f"NIFTY{expiry_str}{put_strike}PE",
