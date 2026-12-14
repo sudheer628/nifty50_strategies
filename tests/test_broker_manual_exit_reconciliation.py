@@ -122,13 +122,15 @@ def test_auto_record_manual_exit_single_leg(mock_snapshot):
     assert res["realized_pnl_pts"] == 30.0
     assert res["realized_pnl_pct"] == 30.0
     
-    # Snapshot FSM check
+    # Separated live_execution reflects manual exit; pure Alpha FSM remains untouched
     with open(snap_file, "r") as f:
         snap = json.load(f)
-    assert snap["alpha_fsm"]["call_leg"]["status"] == "MANUAL_CLOSED"
-    assert snap["alpha_fsm"]["call_leg"]["exit_price"] == 130.0
+    assert snap["live_execution"]["call_leg"]["status"] == "MANUAL_CLOSED"
+    assert snap["live_execution"]["call_leg"]["exit_price"] == 130.0
+    assert snap["live_execution"]["put_leg"]["status"] == "OPEN"
+    assert snap["alpha_fsm"]["call_leg"]["status"] == "ACTIVE"
     assert snap["alpha_fsm"]["put_leg"]["status"] == "ACTIVE"
-    # Cycle remains open because put leg is still ACTIVE
+    # Cycle stays ongoing so paper/Alpha FSM tracking continues until Monday expiry
     assert snap.get("status") == "ongoing"
     
     # Auth key should be cleaned
@@ -172,13 +174,17 @@ def test_auto_record_manual_exit_dual_leg_closes_cycle_and_gate(mock_snapshot):
     
     with open(snap_file, "r") as f:
         snap = json.load(f)
-    assert snap["status"] == "closed"
-    assert snap["alpha_fsm"]["call_leg"]["status"] == "MANUAL_CLOSED"
-    assert snap["alpha_fsm"]["put_leg"]["status"] == "MANUAL_CLOSED"
+    assert snap["status"] == "ongoing"
+    assert snap["live_execution"]["call_leg"]["status"] == "MANUAL_CLOSED"
+    assert snap["live_execution"]["put_leg"]["status"] == "MANUAL_CLOSED"
+    assert snap["alpha_fsm"]["call_leg"]["status"] == "ACTIVE"
+    assert snap["alpha_fsm"]["put_leg"]["status"] == "ACTIVE"
     
     with open(active_file, "r") as f:
         active = json.load(f)
-    assert active["5day_strategy"]["status"] == "closed"
+    assert active["5day_strategy"]["status"] == "active"
+    assert active["5day_strategy"]["live_execution"]["call_leg"]["status"] == "MANUAL_CLOSED"
+    assert active["5day_strategy"]["live_execution"]["put_leg"]["status"] == "MANUAL_CLOSED"
     
     # Gate should be reset to 0
     assert r.get("ORDERS_LIVE_TUE") == "0"
@@ -224,7 +230,9 @@ def test_reconcile_broker_positions_detects_manual_exit(mock_snapshot):
     
     with open(snap_file, "r") as f:
         snap = json.load(f)
-    assert snap["alpha_fsm"]["call_leg"]["status"] == "MANUAL_CLOSED"
+    assert snap["live_execution"]["call_leg"]["status"] == "MANUAL_CLOSED"
+    assert snap["live_execution"]["put_leg"]["status"] == "OPEN"
+    assert snap["alpha_fsm"]["call_leg"]["status"] == "ACTIVE"
     assert snap["alpha_fsm"]["put_leg"]["status"] == "ACTIVE"
 
 
@@ -279,10 +287,12 @@ def test_reconcile_broker_positions_detects_bot_exit_via_tag(mock_snapshot):
     
     with open(snap_file, "r") as f:
         snap = json.load(f)
-    assert snap["alpha_fsm"]["call_leg"]["status"] == "TRAILING_STOP_CLOSED"
-    assert "AUTO_DETECTED bot exit" in snap["alpha_fsm"]["call_leg"]["exit_reason"]
-    assert "tag=TUE-SL" in snap["alpha_fsm"]["call_leg"]["exit_reason"]
-    assert "order_id=261126000004642" in snap["alpha_fsm"]["call_leg"]["exit_reason"]
+    assert snap["live_execution"]["call_leg"]["status"] == "BOT_CLOSED"
+    assert "AUTO_DETECTED bot exit" in snap["live_execution"]["call_leg"]["exit_reason"]
+    assert "tag=TUE-SL" in snap["live_execution"]["call_leg"]["exit_reason"]
+    assert "order_id=261126000004642" in snap["live_execution"]["call_leg"]["exit_reason"]
+    assert snap["live_execution"]["put_leg"]["status"] == "OPEN"
+    assert snap["alpha_fsm"]["call_leg"]["status"] == "ACTIVE"
     assert snap["alpha_fsm"]["put_leg"]["status"] == "ACTIVE"
 
 
@@ -384,10 +394,9 @@ def test_auto_record_manual_exit_missing_buy_price_does_not_crash(mock_snapshot)
 
     with open(snap_file, "r") as f:
         updated_s = json.load(f)
-    call_leg = updated_s["alpha_fsm"]["call_leg"]
-    assert call_leg["status"] == "MANUAL_CLOSED"
-    assert call_leg["is_estimated"] is True
-    assert call_leg["realized_pnl"] is None
+    assert updated_s["live_execution"]["call_leg"]["status"] == "MANUAL_CLOSED"
+    assert updated_s["alpha_fsm"]["call_leg"]["status"] == "ACTIVE"
+    assert res["alpha_fsm_preserved"] is True
 
 
 def test_contract_matches_requires_exact_resolved_expiry():
@@ -689,7 +698,7 @@ def test_auto_record_manual_exit_ignores_profit_target_closed_legs(mock_snapshot
         redis_client=MockRedis(),
     )
     assert res["success"] is True
-    assert "already closed with status PROFIT_TARGET_CLOSED" in res["info"]
+    assert "already closed/paper-only in live_execution" in res["info"]
     with open(snap_file, "r") as f:
         updated_snap = json.load(f)
     assert updated_snap["alpha_fsm"]["call_leg"]["status"] == "PROFIT_TARGET_CLOSED"
@@ -807,7 +816,8 @@ def test_reconcile_broker_positions_different_contract_not_treated_as_shared(moc
 
     with open(snap_file, "r") as f:
         updated_snap = json.load(f)
-    assert updated_snap["alpha_fsm"]["call_leg"]["status"] == "MANUAL_CLOSED"
+    assert updated_snap["live_execution"]["call_leg"]["status"] == "MANUAL_CLOSED"
+    assert updated_snap["alpha_fsm"]["call_leg"]["status"] == "ACTIVE"
 
 
 def test_reconcile_skips_paper_broker_cleanly(tmp_path):

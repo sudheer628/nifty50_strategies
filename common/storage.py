@@ -786,15 +786,291 @@ def update_active_peak_state(peak_data: dict, filepath: Optional[str] = None) ->
     return True
 
 
+def _sync_fields_to_active_strategies(fields: dict, filepath: Optional[str] = None) -> None:
+    """Best-effort sync of snapshot tracking fields into active_strategies.json."""
+    try:
+        from common.unified_strategy_store import (
+            load_active_strategies,
+            save_active_strategies,
+            strategy_lock,
+            ACTIVE_STRATEGIES_JSON,
+        )
+        target_active = ACTIVE_STRATEGIES_JSON
+        track_name = "3day_strategy" if (filepath and "thursday" in str(filepath).lower()) else "5day_strategy"
+        with strategy_lock(target_active):
+            active = load_active_strategies(filepath=target_active)
+            if active and track_name in active:
+                active[track_name].update(fields)
+                save_active_strategies(active, filepath=target_active)
+    except Exception as exc:
+        logger.debug("Failed to sync %s to active_strategies.json: %s", list(fields.keys()), exc)
+
+
+def _normalize_live_leg_key(leg: str) -> str:
+    """Normalize leg identifier to 'call_leg' or 'put_leg'."""
+    val = str(leg or "").strip().lower()
+    if val in ("call", "ce", "call_leg"):
+        return "call_leg"
+    if val in ("put", "pe", "put_leg"):
+        return "put_leg"
+    raise ValueError(f"Invalid option leg '{leg}'; expected CE/CALL or PE/PUT.")
+
+
+def init_live_execution_state(entry_status: str, broker: Optional[str] = None) -> dict:
+    """Initialize separated live broker execution ledger alongside alpha_fsm.
+
+    For ``PAPER_ENTRY`` or paper/simulation brokers, both legs initialize with
+    ``status='PAPER_ONLY'`` so live order placement/reconciliation is structurally
+    impossible while paper strategy evaluation runs continuously.
+    """
+    status_norm = str(entry_status or "").upper().strip()
+    broker_norm = str(broker or "").lower().strip()
+    is_paper = status_norm == "PAPER_ENTRY" or broker_norm in ("paper", "simulation", "none", "")
+    entry_mode = "PAPER" if is_paper else "LIVE"
+    leg_status = "PAPER_ONLY" if is_paper else "OPEN"
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+
+    def _empty_leg() -> dict:
+        return {
+            "status": leg_status,
+            "exit_price": None,
+            "exit_ts": None,
+            "exit_qty": None,
+            "exit_order_id": None,
+            "exit_reason": "",
+            "source": "",
+        }
+
+    return {
+        "entry_mode": entry_mode,
+        "broker": broker_norm or ("paper" if is_paper else ""),
+        "call_leg": _empty_leg(),
+        "put_leg": _empty_leg(),
+        "updated_ts": now_ts,
+    }
+
+
+def get_live_execution_state(snapshot: Optional[dict], fallback: Optional[dict] = None) -> dict:
+    """Return normalized live_execution ledger with backward-compatible fallback.
+
+    Reads ``snapshot['live_execution']`` when present, else checks
+    ``fallback['live_execution']``, and otherwise lazily synthesizes a view
+    from ``entry_status``, ``broker``, ``manual_exits``, and legacy
+    ``MANUAL_CLOSED`` entries in ``alpha_fsm``.
+    """
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    fb = fallback if isinstance(fallback, dict) else {}
+    existing = snap.get("live_execution")
+    if not isinstance(existing, dict) and isinstance(fb.get("live_execution"), dict):
+        existing = fb.get("live_execution")
+
+    merged_meta = fb if not snap else snap
+    entry_status = str(
+        merged_meta.get("entry_status") or fb.get("entry_status") or ""
+    ).upper().strip()
+    broker = str(
+        merged_meta.get("broker") or fb.get("broker") or ""
+    ).lower().strip()
+
+    if isinstance(existing, dict) and ("call_leg" in existing or "put_leg" in existing):
+        base = init_live_execution_state(
+            entry_status="PAPER_ENTRY" if existing.get("entry_mode") == "PAPER" else (entry_status or "FILLED"),
+            broker=existing.get("broker") or broker or None,
+        )
+        base["entry_mode"] = existing.get("entry_mode") or base["entry_mode"]
+        if existing.get("broker"):
+            base["broker"] = str(existing["broker"]).lower().strip()
+        for leg_key in ("call_leg", "put_leg"):
+            if isinstance(existing.get(leg_key), dict):
+                base[leg_key].update(existing[leg_key])
+        if existing.get("updated_ts"):
+            base["updated_ts"] = existing["updated_ts"]
+        return base
+
+    # Backward-compatible lazy synthesis for pre-migration cycles/records.
+    is_paper = entry_status == "PAPER_ENTRY" or broker in ("paper", "simulation")
+    if not entry_status and not broker:
+        is_paper = True
+    synth = init_live_execution_state(
+        entry_status="PAPER_ENTRY" if is_paper else "FILLED",
+        broker=broker or ("paper" if is_paper else ""),
+    )
+    if is_paper:
+        return synth
+
+    alpha_fsm = snap.get("alpha_fsm") or fb.get("alpha_fsm") or {}
+    manual_exits = fb.get("manual_exits") or snap.get("manual_exits") or {}
+    for opt_code, leg_key in (("CE", "call_leg"), ("PE", "put_leg")):
+        fsm_leg = alpha_fsm.get(leg_key) if isinstance(alpha_fsm, dict) else {}
+        fsm_status = str((fsm_leg or {}).get("status") or "").upper().strip()
+        manual_info = manual_exits.get(opt_code) if isinstance(manual_exits, dict) else None
+        if fsm_status == "MANUAL_CLOSED" or isinstance(manual_info, dict):
+            src_info = manual_info if isinstance(manual_info, dict) else fsm_leg
+            synth[leg_key].update({
+                "status": "MANUAL_CLOSED",
+                "exit_price": src_info.get("exit_price"),
+                "exit_ts": src_info.get("exit_ts") or src_info.get("recorded_ts"),
+                "exit_qty": src_info.get("exit_qty"),
+                "exit_reason": src_info.get("exit_reason") or "Legacy MANUAL_CLOSED",
+                "source": "legacy_migration",
+            })
+        elif fsm_status == "PROFIT_TARGET_CLOSED":
+            synth[leg_key].update({
+                "status": "BOT_CLOSED",
+                "exit_price": (fsm_leg or {}).get("exit_price"),
+                "exit_ts": (fsm_leg or {}).get("exit_ts"),
+                "exit_reason": (fsm_leg or {}).get("exit_reason") or "PROFIT_TARGET_CLOSED",
+                "source": "legacy_migration",
+            })
+    return synth
+
+
+def is_live_leg_open(snapshot: Optional[dict], leg: str, fallback: Optional[dict] = None) -> bool:
+    """Return True strictly when entry is LIVE and the given leg is still OPEN."""
+    leg_key = _normalize_live_leg_key(leg)
+    live_exec = get_live_execution_state(snapshot, fallback=fallback)
+    return (
+        str(live_exec.get("entry_mode") or "").upper() == "LIVE"
+        and str((live_exec.get(leg_key) or {}).get("status") or "").upper() == "OPEN"
+    )
+
+
+def update_live_execution_state(
+    filepath: Optional[str],
+    leg: str,
+    status: str,
+    exit_price: Optional[float] = None,
+    exit_ts: Optional[int] = None,
+    exit_qty: Optional[int] = None,
+    exit_order_id: Optional[str] = None,
+    exit_reason: str = "",
+    source: str = "",
+    cycle_id: Optional[str] = None,
+    broker: Optional[str] = None,
+) -> Optional[dict]:
+    """Update a single leg in snapshot['live_execution'] and sync to active_strategies.json."""
+    target_file = filepath or ACTIVE_SNAPSHOT_FILE
+    snapshot = load_active_snapshot(filepath=target_file)
+    if not snapshot:
+        return None
+    if cycle_id and snapshot.get("cycle_id") and snapshot.get("cycle_id") != cycle_id:
+        logger.warning(
+            "Cycle ID mismatch in update_live_execution_state: snapshot has %s, expected %s. Skipping.",
+            snapshot.get("cycle_id"),
+            cycle_id,
+        )
+        return None
+
+    leg_key = _normalize_live_leg_key(leg)
+    live_exec = get_live_execution_state(
+        snapshot,
+        fallback={"broker": broker} if broker else None,
+    )
+    if broker and not live_exec.get("broker"):
+        live_exec["broker"] = str(broker).lower().strip()
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    leg_entry = live_exec.setdefault(leg_key, {})
+    leg_entry["status"] = str(status).upper().strip()
+    if exit_price is not None:
+        leg_entry["exit_price"] = round(float(exit_price), 2)
+    if exit_ts is not None:
+        leg_entry["exit_ts"] = int(exit_ts)
+    if exit_qty is not None:
+        leg_entry["exit_qty"] = int(exit_qty)
+    if exit_order_id is not None:
+        leg_entry["exit_order_id"] = str(exit_order_id)
+    if exit_reason:
+        leg_entry["exit_reason"] = str(exit_reason)
+    if source:
+        leg_entry["source"] = str(source)
+    live_exec["updated_ts"] = now_ts
+
+    snapshot["live_execution"] = live_exec
+    _atomic_write_json(target_file, snapshot)
+    _sync_fields_to_active_strategies({"live_execution": live_exec}, filepath=target_file)
+    return live_exec
+
+
+def record_paper_target_exit(
+    filepath: Optional[str] = None,
+    *,
+    target_hit: bool = True,
+    hit_ts: Optional[int] = None,
+    time_ist: Optional[str] = None,
+    call_price: Optional[float] = None,
+    put_price: Optional[float] = None,
+    pnl_pts: Optional[float] = None,
+    pnl_pct: Optional[float] = None,
+    pnl_inr: Optional[float] = None,
+    trigger_rule: Optional[str] = None,
+    cycle_id: Optional[str] = None,
+    preserve_first_hit: bool = True,
+) -> bool:
+    """Record pure strategy 20% / opening-window profit target exit on the snapshot.
+
+    Keeps ``snapshot['status']`` untouched (ongoing through Monday expiry) and leaves
+    ``alpha_fsm`` strictly intact so Alpha FSM and collectors continue recording
+    full-week paper P&L metrics.
+    """
+    target_file = filepath or ACTIVE_SNAPSHOT_FILE
+    snapshot = load_active_snapshot(filepath=target_file)
+    if not snapshot:
+        return False
+
+    if cycle_id and snapshot.get("cycle_id") and snapshot.get("cycle_id") != cycle_id:
+        logger.warning(
+            "Cycle ID mismatch in record_paper_target_exit: snapshot has %s, expected %s. Skipping.",
+            snapshot.get("cycle_id"),
+            cycle_id,
+        )
+        return False
+
+    existing = snapshot.get("paper_target_exit")
+    if preserve_first_hit and isinstance(existing, dict) and existing.get("target_hit"):
+        return True
+
+    ts_val = int(hit_ts or datetime.now(timezone.utc).timestamp())
+    if not time_ist:
+        from zoneinfo import ZoneInfo
+        time_ist = datetime.fromtimestamp(ts_val, tz=timezone.utc).astimezone(
+            ZoneInfo("Asia/Kolkata")
+        ).strftime("%Y-%m-%d %H:%M:%S IST")
+
+    payload = {
+        "target_hit": bool(target_hit),
+        "hit_ts": ts_val,
+        "time_ist": str(time_ist),
+        "call_price": round(float(call_price), 2) if call_price is not None else None,
+        "put_price": round(float(put_price), 2) if put_price is not None else None,
+        "pnl_pts": round(float(pnl_pts), 2) if pnl_pts is not None else None,
+        "pnl_pct": round(float(pnl_pct), 2) if pnl_pct is not None else None,
+        "pnl_inr": round(float(pnl_inr), 2) if pnl_inr is not None else None,
+        "trigger_rule": str(trigger_rule or "PROFIT_TARGET_20PCT"),
+    }
+    snapshot["paper_target_exit"] = payload
+    _atomic_write_json(target_file, snapshot)
+    _sync_fields_to_active_strategies({"paper_target_exit": payload}, filepath=target_file)
+    return True
+
+
 def update_snapshot_for_profit_target_exit(
     filepath: Optional[str] = None,
     call_exit_price: Optional[float] = None,
     put_exit_price: Optional[float] = None,
     cycle_id: Optional[str] = None,
+    *,
+    mark_cycle_closed: bool = False,
+    update_alpha_fsm: bool = False,
+    update_live_execution: bool = False,
+    trigger_rule: str = "PROFIT_TARGET_20PCT",
 ) -> bool:
     """
-    Update active snapshot alpha_fsm legs to PROFIT_TARGET_CLOSED and mark cycle closed
-    upon automated 20% strangle profit exit.
+    Record automated 20% strangle profit target exit on the active snapshot.
+
+    Always records ``paper_target_exit`` for pure strategy P&L continuity.
+    By default preserves ``snapshot['status']`` (ongoing through Monday expiry) and
+    preserves ``alpha_fsm`` unless explicitly requested, ensuring paper trading and
+    collectors do not terminate mid-week.
     """
     target_file = filepath or ACTIVE_SNAPSHOT_FILE
     snapshot = load_active_snapshot(filepath=target_file)
@@ -809,44 +1085,73 @@ def update_snapshot_for_profit_target_exit(
         )
         return False
 
-    alpha_fsm = snapshot.setdefault("alpha_fsm", {})
-    call_leg = alpha_fsm.setdefault("call_leg", {})
-    put_leg = alpha_fsm.setdefault("put_leg", {})
+    call_buy = (snapshot.get("alpha_fsm") or {}).get("call_leg", {}).get("buy_price") or snapshot.get("call_buy_price")
+    put_buy = (snapshot.get("alpha_fsm") or {}).get("put_leg", {}).get("buy_price") or snapshot.get("put_buy_price")
 
-    call_buy = call_leg.get("buy_price") or snapshot.get("call_buy_price")
-    put_buy = put_leg.get("buy_price") or snapshot.get("put_buy_price")
-
-    call_leg["status"] = "PROFIT_TARGET_CLOSED"
-    if call_exit_price is not None:
-        call_leg["exit_price"] = round(float(call_exit_price), 2)
-        if call_buy is not None:
-            call_leg["realized_pnl"] = round(float(call_exit_price) - float(call_buy), 2)
-
-    put_leg["status"] = "PROFIT_TARGET_CLOSED"
-    if put_exit_price is not None:
-        put_leg["exit_price"] = round(float(put_exit_price), 2)
-        if put_buy is not None:
-            put_leg["realized_pnl"] = round(float(put_exit_price) - float(put_buy), 2)
-
-    c_pnl = call_leg.get("realized_pnl") or 0.0
-    p_pnl = put_leg.get("realized_pnl") or 0.0
-    total_pnl = round(float(c_pnl) + float(p_pnl), 2)
-
-    alpha_fsm["state"] = "FLAT"
-    alpha_fsm["realized_pnl_pts"] = total_pnl
-    alpha_fsm["unrealized_pnl_pts"] = 0.0
-    alpha_fsm["total_gainloss"] = total_pnl
+    c_pnl = round(float(call_exit_price) - float(call_buy), 2) if (call_exit_price is not None and call_buy is not None) else 0.0
+    p_pnl = round(float(put_exit_price) - float(put_buy), 2) if (put_exit_price is not None and put_buy is not None) else 0.0
+    total_pnl = round(c_pnl + p_pnl, 2)
     cost = float(call_buy or 0.0) + float(put_buy or 0.0)
-    if cost > 0:
-        alpha_fsm["roi_pct"] = round((total_pnl / cost) * 100.0, 2)
-    snapshot["status"] = "closed"
-    snapshot["closed_at"] = int(datetime.now(timezone.utc).timestamp())
-    snapshot["close_reason"] = "PROFIT_TARGET_20PCT"
+    roi_pct = round((total_pnl / cost) * 100.0, 2) if cost > 0 else 0.0
+
+    record_paper_target_exit(
+        filepath=target_file,
+        target_hit=True,
+        call_price=call_exit_price,
+        put_price=put_exit_price,
+        pnl_pts=total_pnl,
+        pnl_pct=roi_pct,
+        trigger_rule=trigger_rule,
+        cycle_id=cycle_id,
+    )
+    snapshot = load_active_snapshot(filepath=target_file)
+
+    if update_alpha_fsm:
+        alpha_fsm = snapshot.setdefault("alpha_fsm", {})
+        call_leg = alpha_fsm.setdefault("call_leg", {})
+        put_leg = alpha_fsm.setdefault("put_leg", {})
+        call_leg["status"] = "PROFIT_TARGET_CLOSED"
+        if call_exit_price is not None:
+            call_leg["exit_price"] = round(float(call_exit_price), 2)
+            if call_buy is not None:
+                call_leg["realized_pnl"] = c_pnl
+        put_leg["status"] = "PROFIT_TARGET_CLOSED"
+        if put_exit_price is not None:
+            put_leg["exit_price"] = round(float(put_exit_price), 2)
+            if put_buy is not None:
+                put_leg["realized_pnl"] = p_pnl
+        alpha_fsm["state"] = "FLAT"
+        alpha_fsm["realized_pnl_pts"] = total_pnl
+        alpha_fsm["unrealized_pnl_pts"] = 0.0
+        alpha_fsm["total_gainloss"] = total_pnl
+        if cost > 0:
+            alpha_fsm["roi_pct"] = roi_pct
+
+    if update_live_execution:
+        live_exec = get_live_execution_state(snapshot)
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        if str(live_exec.get("entry_mode") or "").upper() == "LIVE":
+            for leg_key, price in (("call_leg", call_exit_price), ("put_leg", put_exit_price)):
+                if str((live_exec.get(leg_key) or {}).get("status") or "").upper() == "OPEN":
+                    live_exec[leg_key]["status"] = "BOT_CLOSED"
+                    if price is not None:
+                        live_exec[leg_key]["exit_price"] = round(float(price), 2)
+                    live_exec[leg_key]["exit_ts"] = now_ts
+                    live_exec[leg_key]["exit_reason"] = trigger_rule
+                    live_exec[leg_key]["source"] = "profit_target_exit"
+            live_exec["updated_ts"] = now_ts
+            snapshot["live_execution"] = live_exec
+            _sync_fields_to_active_strategies({"live_execution": live_exec}, filepath=target_file)
+
+    if mark_cycle_closed:
+        snapshot["status"] = "closed"
+        snapshot["closed_at"] = int(datetime.now(timezone.utc).timestamp())
+        snapshot["close_reason"] = trigger_rule
 
     _atomic_write_json(target_file, snapshot)
     logger.info(
-        "Updated snapshot %s for cycle %s: legs marked PROFIT_TARGET_CLOSED (call_exit=%s, put_exit=%s), cycle marked CLOSED",
-        target_file, expected_cycle, call_exit_price, put_exit_price
+        "Updated snapshot %s for cycle %s: paper_target_exit recorded (call_exit=%s, put_exit=%s, closed=%s)",
+        target_file, expected_cycle, call_exit_price, put_exit_price, mark_cycle_closed,
     )
     return True
 

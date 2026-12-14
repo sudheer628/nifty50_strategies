@@ -622,7 +622,8 @@ def on_new_peak(event: Dict[str, Any]) -> bool:
 
     1. Live F&O Exit Authorization: Authorizes full strangle square-off (both CALL + PUT legs)
        in Redis and syncs to MongoDB & active_strategies.json if both legs are currently ACTIVE.
-    2. Snapshot State Transition: Marks alpha_fsm legs as PROFIT_TARGET_CLOSED and cycle as CLOSED.
+    1. Records pure strategy exit signal & authorizes ONLY open live legs in Redis.
+    2. Records paper_target_exit on snapshot (preserving alpha_fsm & ongoing cycle continuity).
     3. Discord Webhook Notification: Dispatches real-time styled Discord webhook notification.
 
     Returns:

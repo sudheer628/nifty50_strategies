@@ -38,8 +38,11 @@ from common.fno_keys import (  # noqa: E402
     normalize_expiry,
     parse_enabled_key,
 )
-from common.fsm_strategy import evaluate_fsm_tick  # noqa: E402
-from common.storage import load_active_snapshot, update_active_fsm_state  # noqa: E402
+from common.storage import (  # noqa: E402
+    get_live_execution_state,
+    load_active_snapshot,
+    update_live_execution_state,
+)
 from common import unified_strategy_store as uss  # noqa: E402
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -92,24 +95,6 @@ def mark_manual_exit(
         raise RuntimeError(f"No active snapshot at {snapshot_file}")
     if str(snap.get("status") or "").lower() == "closed":
         raise RuntimeError(f"Cycle {snap.get('cycle_id')} is already closed")
-    fsm = snap.get("alpha_fsm") or {}
-    leg_key = "call_leg" if leg == "CALL" else "put_leg"
-    fsm_leg = fsm.get(leg_key) or {}
-    if not fsm_leg:
-        raise RuntimeError(f"Cycle {snap.get('cycle_id')} has no Alpha FSM {leg} leg")
-    if fsm_leg.get("status") != "ACTIVE" and not force:
-        raise RuntimeError(
-            f"{leg} leg is already {fsm_leg.get('status')} (exit ₹{fsm_leg.get('exit_price')}). Use --force to overwrite."
-        )
-
-    opt = "CE" if leg == "CALL" else "PE"
-    strike = int(snap["call_strike"] if leg == "CALL" else snap["put_strike"])
-    if int(fsm_leg.get("strike") or strike) != strike:
-        raise RuntimeError(
-            f"Snapshot {leg} strike {strike} differs from Alpha FSM leg strike {fsm_leg.get('strike')}; repair state first."
-        )
-    expiry_iso = normalize_expiry(snap.get("expiry_date"))
-
     active = uss.load_active_strategies(filepath=active_file)
     record = active.get(norm) or {}
     same_cycle = record.get("cycle_id") == snap.get("cycle_id")
@@ -118,20 +103,31 @@ def mark_manual_exit(
         or (record.get("broker") if same_cycle else None)
         or config.get_broker_for_track(norm)
     ).lower().strip()
+
+    fsm = snap.get("alpha_fsm") or {}
+    leg_key = "call_leg" if leg == "CALL" else "put_leg"
+    fsm_leg = fsm.get(leg_key) or {}
+    live_exec = get_live_execution_state(snap, fallback={"broker": broker} if broker else None)
+    live_leg = live_exec.get(leg_key) or {}
+    if not force and str(live_leg.get("status") or "").upper() != "OPEN":
+        raise RuntimeError(
+            f"{leg} live leg is already {live_leg.get('status')} (exit ₹{live_leg.get('exit_price')}). Use --force to overwrite."
+        )
+
+    opt = "CE" if leg == "CALL" else "PE"
+    strike = int(snap["call_strike"] if leg == "CALL" else snap["put_strike"])
+    if fsm_leg and int(fsm_leg.get("strike") or strike) != strike:
+        raise RuntimeError(
+            f"Snapshot {leg} strike {strike} differs from Alpha FSM leg strike {fsm_leg.get('strike')}; repair state first."
+        )
+    expiry_iso = normalize_expiry(snap.get("expiry_date"))
+
     exit_qty = int(qty) if qty else uss.resolve_cycle_entry_qty(norm, record if same_cycle else {}, snap)
 
-    # 1. Alpha FSM: close the leg at the user's fill and recompute state / P&L
-    new_fsm = copy.deepcopy(fsm)
-    buy = float(fsm_leg.get("buy_price") or 0.0)
-    new_leg = new_fsm[leg_key]
-    new_leg.update({
-        "status": "MANUAL_CLOSED",
-        "exit_price": round(float(price), 2),
-        "exit_ts": int(exit_ts),
-        "exit_reason": f"MANUAL_SELL by user at ₹{float(price):.2f} ({_ist(exit_ts)}), qty {exit_qty}",
-        "realized_pnl": round(float(price) - buy, 2),
-    })
-    new_fsm, _ = evaluate_fsm_tick(new_fsm, None, None, int(exit_ts))
+    # 1. Pure strategy Alpha FSM is NEVER overwritten by manual sells; record on live_execution instead
+    buy = float(fsm_leg.get("buy_price") or snap.get(f"{leg.lower()}_buy_price") or 0.0)
+    manual_reason = f"MANUAL_SELL by user at ₹{float(price):.2f} ({_ist(exit_ts)}), qty {exit_qty}"
+    live_pnl_pts = round(float(price) - buy, 2) if buy > 0 else None
 
     # 2. Redis plan
     exited_key = build_exited_qty_key(cyc, expiry_iso, strike, opt, broker)
@@ -139,8 +135,9 @@ def mark_manual_exit(
     plan: Dict[str, Any] = {
         "track": norm, "cycle_id": snap.get("cycle_id"), "leg": leg, "contract": f"{strike} {opt} exp {expiry_iso}",
         "broker": broker, "qty": exit_qty, "fill_price": round(float(price), 2), "exit_time": _ist(exit_ts),
-        "realized_pnl_pts": new_leg["realized_pnl"],
-        "fsm_state": f"{fsm.get('state')} -> {new_fsm.get('state')}",
+        "live_realized_pnl_pts": live_pnl_pts,
+        "alpha_fsm_preserved": True,
+        "fsm_state": f"{fsm.get('state')} (unchanged)",
         "redis_exited_key": exited_key, "dry_run": dry_run,
     }
 
@@ -174,6 +171,25 @@ def mark_manual_exit(
         return plan
 
     # 3. Writes
+    updated_live_exec = update_live_execution_state(
+        snapshot_file,
+        leg=opt,
+        status="MANUAL_CLOSED",
+        exit_price=round(float(price), 2),
+        exit_ts=int(exit_ts),
+        exit_qty=exit_qty,
+        exit_reason=manual_reason,
+        source="manual_cli",
+        cycle_id=snap.get("cycle_id"),
+        broker=broker,
+    )
+    if updated_live_exec is None:
+        raise RuntimeError(f"Failed to write live_execution state to {snapshot_file}")
+
+    c_live = str((updated_live_exec.get("call_leg") or {}).get("status") or "").upper()
+    p_live = str((updated_live_exec.get("put_leg") or {}).get("status") or "").upper()
+    both_live_closed = (c_live != "OPEN" and p_live != "OPEN")
+
     if r is not None:
         prev = 0
         try:
@@ -187,23 +203,18 @@ def mark_manual_exit(
             if canonical_enabled not in leg_enabled_keys:
                 r.delete(canonical_enabled)
             remaining = [k for k in r.scan_iter(f"fno:{broker}:enabled:{cyc}:*") if r.get(k)]
-            if not remaining:
+            if not remaining or both_live_closed:
                 r.set(t["gate"], "0")
                 r.set(t["alias"], "0")
                 plan["gate_reset"] = t["gate"]
     else:
         plan["redis_warning"] = "Redis unavailable: exited qty NOT recorded; re-run when Redis is reachable."
 
-    if not update_active_fsm_state(new_fsm, filepath=snapshot_file):
-        raise RuntimeError(f"Failed to write Alpha FSM state to {snapshot_file}")
-
     if same_cycle:
         with uss.strategy_lock(active_file):
             active = uss.load_active_strategies(filepath=active_file)
             rec = active.get(norm) or {}
-            alpha = rec.setdefault("exit_signals", {}).setdefault("alpha_fsm", {})
-            alpha[f"{leg.lower()}_triggered"] = True
-            alpha[f"{leg.lower()}_status"] = "MANUAL_CLOSED"
+            rec["live_execution"] = updated_live_exec
             rec.setdefault("manual_exits", []).append({
                 "leg": leg, "strike": strike, "option_type": opt, "qty": exit_qty,
                 "price": round(float(price), 2), "timestamp": int(exit_ts), "time_ist": _ist(exit_ts),

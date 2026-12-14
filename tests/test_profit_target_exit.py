@@ -213,20 +213,18 @@ class ProfitTargetExitTests(unittest.TestCase):
             self.assertEqual(fake_redis.get("ORDERS_LIVE_TUE"), "1")
             self.assertEqual(fake_redis.get("fno:orders_live:tuesday"), "1")
 
-            # 3. Verify snapshot was updated: legs marked PROFIT_TARGET_CLOSED and cycle CLOSED
+            # 3. Verify paper_target_exit was recorded while cycle/alpha_fsm remain ongoing for full-week telemetry
             reloaded_snap = load_active_snapshot(filepath=self.snap_tue)
-            self.assertEqual(reloaded_snap["status"], "closed")
-            self.assertEqual(reloaded_snap["close_reason"], "PROFIT_TARGET_20PCT")
+            self.assertEqual(reloaded_snap["status"], "open")
+            pte = reloaded_snap["paper_target_exit"]
+            self.assertTrue(pte["target_hit"])
+            self.assertEqual(pte["call_price"], 190.0)
+            self.assertEqual(pte["put_price"], 170.0)
+            self.assertEqual(pte["pnl_pts"], 60.0)
             call_leg = reloaded_snap["alpha_fsm"]["call_leg"]
             put_leg = reloaded_snap["alpha_fsm"]["put_leg"]
-            self.assertEqual(call_leg["status"], "PROFIT_TARGET_CLOSED")
-            self.assertEqual(call_leg["exit_price"], 190.0)
-            self.assertEqual(call_leg["realized_pnl"], 40.0)
-            self.assertEqual(put_leg["status"], "PROFIT_TARGET_CLOSED")
-            self.assertEqual(put_leg["exit_price"], 170.0)
-            self.assertEqual(put_leg["realized_pnl"], 20.0)
-            self.assertEqual(reloaded_snap["alpha_fsm"]["realized_pnl_pts"], 60.0)
-            self.assertEqual(reloaded_snap["alpha_fsm"]["state"], "FLAT")
+            self.assertEqual(call_leg["status"], "ACTIVE")
+            self.assertEqual(put_leg["status"], "ACTIVE")
 
     @patch("common.profit_monitor.send_peak_alert_discord", return_value=True)
     @patch("common.unified_strategy_store.get_mongodb_db", return_value=None)
@@ -385,9 +383,10 @@ class ProfitTargetExitTests(unittest.TestCase):
             self.assertIsNotNone(fake_redis.get("fno:upstox:enabled:tue:2026-12-01:25500:CE"))
             self.assertIsNotNone(fake_redis.get("fno:upstox:enabled:tue:2026-12-01:25500:PE"))
 
-            # Snapshot is closed
+            # Paper target recorded while snapshot stays ongoing for full-week paper tracking
             reloaded_snap = load_active_snapshot(filepath=self.snap_tue)
-            self.assertEqual(reloaded_snap["status"], "closed")
+            self.assertEqual(reloaded_snap["status"], "open")
+            self.assertTrue(reloaded_snap["paper_target_exit"]["target_hit"])
 
     @patch("common.profit_monitor.send_peak_alert_discord", return_value=True)
     @patch("common.unified_strategy_store.get_mongodb_db", return_value=None)
@@ -467,11 +466,12 @@ class ProfitTargetExitTests(unittest.TestCase):
             self.assertEqual(fake_redis.get("ORDERS_LIVE_THU"), "1")
             self.assertEqual(fake_redis.get("fno:orders_live:thursday"), "1")
 
-            # 3. Verify Thursday snapshot is closed with PROFIT_TARGET_CLOSED
+            # 3. Verify Thursday snapshot records paper_target_exit while keeping ongoing continuity
             reloaded_snap = load_active_snapshot(filepath=self.snap_thu)
-            self.assertEqual(reloaded_snap["status"], "closed")
-            self.assertEqual(reloaded_snap["alpha_fsm"]["call_leg"]["status"], "PROFIT_TARGET_CLOSED")
-            self.assertEqual(reloaded_snap["alpha_fsm"]["put_leg"]["status"], "PROFIT_TARGET_CLOSED")
+            self.assertEqual(reloaded_snap["status"], "open")
+            self.assertTrue(reloaded_snap["paper_target_exit"]["target_hit"])
+            self.assertEqual(reloaded_snap["alpha_fsm"]["call_leg"]["status"], "ACTIVE")
+            self.assertEqual(reloaded_snap["alpha_fsm"]["put_leg"]["status"], "ACTIVE")
 
 
 if __name__ == "__main__":

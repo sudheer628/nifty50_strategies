@@ -84,6 +84,7 @@ from common.storage import (
     load_active_snapshot,
     update_active_fsm_state,
     generate_cycle_id,
+    init_live_execution_state,
     insert_gate_deferred_shadow,
     insert_timing_shadow_entry,
     get_timing_shadow_entries,
@@ -786,6 +787,7 @@ def collect_once(
                 "total_intrinsic": ie["total_intrinsic"],
                 "total_extrinsic": ie["total_extrinsic"],
                 "smart_gate": gate_dict if "gate_dict" in locals() else (gate_res.to_dict() if "gate_res" in locals() else {}),
+                "live_execution": init_live_execution_state(entry_status, broker_name),
                 "alpha_fsm": init_fsm_state(
                     call_strike=call_strike,
                     put_strike=put_strike,
@@ -905,6 +907,7 @@ def collect_once(
                 "total_intrinsic": ie["total_intrinsic"],
                 "total_extrinsic": ie["total_extrinsic"],
                 "smart_gate": {"status": "MIDWEEK_FALLBACK", "should_enter": True},
+                "live_execution": init_live_execution_state(entry_status, broker_name),
                 "alpha_fsm": init_fsm_state(
                     call_strike=call_strike,
                     put_strike=put_strike,

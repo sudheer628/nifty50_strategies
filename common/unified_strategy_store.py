@@ -162,6 +162,8 @@ def create_empty_strategy_record(track: str) -> Dict[str, Any]:
         "put_strike": None,
         "day1_locked_price": None,
         "latest_ltp": None,
+        "live_execution": None,
+        "paper_target_exit": None,
         "exit_signals": {
             "peak_20pct": {
                 "status": "PENDING",
@@ -831,6 +833,14 @@ def update_locked_prices(
             strat["broker"] = str(broker)
         if entry_status:
             strat["entry_status"] = str(entry_status)
+        from common.storage import init_live_execution_state
+        effective_status = entry_status or (
+            "PAPER_ENTRY" if str(broker or strat.get("broker") or "").lower().strip() in ("paper", "simulation", "") else "FILLED"
+        )
+        strat["live_execution"] = init_live_execution_state(
+            effective_status,
+            broker=broker or strat.get("broker"),
+        )
         strat["updated_at_ist"] = _now_ist_str()
         strat["updated_ts"] = _now_utc_ts()
         save_active_strategies(active, filepath=target)
@@ -1061,22 +1071,48 @@ def publish_exit_authorization_to_redis(
 
     expiry_iso = normalize_expiry(expiry_raw)
 
+    from common.storage import get_live_execution_state
+    same_snap = (
+        snap
+        if isinstance(snap, dict)
+        and (not snap.get("cycle_id") or not strategy_data.get("cycle_id") or snap.get("cycle_id") == strategy_data.get("cycle_id"))
+        else {}
+    )
+    live_fallback = dict(strategy_data or {})
+    if broker and not live_fallback.get("broker"):
+        live_fallback["broker"] = broker
+    live_exec = get_live_execution_state(same_snap, fallback=live_fallback)
+    call_live_status = str((live_exec.get("call_leg") or {}).get("status") or "").upper().strip()
+    put_live_status = str((live_exec.get("put_leg") or {}).get("status") or "").upper().strip()
+
     try:
         if call_exit and call_strike_raw:
-            c_strike = int(call_strike_raw)
-            c_key = build_leg_enabled_key(cycle, expiry_iso, c_strike, "CE", broker=broker)
-            c_val = json.dumps({"enabled": True, "qty": target_qty, "mode": "immediate"})
-            r.set(c_key, c_val, ex=604800)
-            published_keys.append(c_key)
-            logger.info("Published Redis authorization key: %s (qty=%d, mode=immediate)", c_key, target_qty)
+            if call_live_status != "OPEN":
+                logger.info(
+                    "[PAPER/LIVE_EXEC_%s] Skipping Redis CALL exit auth for %s cycle %s (strike=%s): live_execution is not OPEN.",
+                    call_live_status or "CLOSED", track, strategy_data.get("cycle_id"), call_strike_raw,
+                )
+            else:
+                c_strike = int(call_strike_raw)
+                c_key = build_leg_enabled_key(cycle, expiry_iso, c_strike, "CE", broker=broker)
+                c_val = json.dumps({"enabled": True, "qty": target_qty, "mode": "immediate"})
+                r.set(c_key, c_val, ex=604800)
+                published_keys.append(c_key)
+                logger.info("Published Redis authorization key: %s (qty=%d, mode=immediate)", c_key, target_qty)
 
         if put_exit and put_strike_raw:
-            p_strike = int(put_strike_raw)
-            p_key = build_leg_enabled_key(cycle, expiry_iso, p_strike, "PE", broker=broker)
-            p_val = json.dumps({"enabled": True, "qty": target_qty, "mode": "immediate"})
-            r.set(p_key, p_val, ex=604800)
-            published_keys.append(p_key)
-            logger.info("Published Redis authorization key: %s (qty=%d, mode=immediate)", p_key, target_qty)
+            if put_live_status != "OPEN":
+                logger.info(
+                    "[PAPER/LIVE_EXEC_%s] Skipping Redis PUT exit auth for %s cycle %s (strike=%s): live_execution is not OPEN.",
+                    put_live_status or "CLOSED", track, strategy_data.get("cycle_id"), put_strike_raw,
+                )
+            else:
+                p_strike = int(put_strike_raw)
+                p_key = build_leg_enabled_key(cycle, expiry_iso, p_strike, "PE", broker=broker)
+                p_val = json.dumps({"enabled": True, "qty": target_qty, "mode": "immediate"})
+                r.set(p_key, p_val, ex=604800)
+                published_keys.append(p_key)
+                logger.info("Published Redis authorization key: %s (qty=%d, mode=immediate)", p_key, target_qty)
 
         if published_keys:
             gate_key = "ORDERS_LIVE_TUE" if cycle == "tue" else "ORDERS_LIVE_THU"
@@ -1250,9 +1286,10 @@ def record_exit_signal_and_sync_mongo(
     sync_active_cycles_to_mongodb(active)
 
     # Publish Redis exit authorization for Alpha FSM exits and qualifying Peak 20% Profit exits
+    # (publish_exit_authorization_to_redis suppresses legs that are PAPER_ONLY/MANUAL_CLOSED/BOT_CLOSED).
     if cat in ("alpha_fsm", "peak_20pct"):
         strat_broker = strat.get("broker") or (strat.get("day1_locked_price") or {}).get("broker")
-        publish_exit_authorization_to_redis(
+        published_keys = publish_exit_authorization_to_redis(
             track=norm,
             call_exit=call_exit,
             put_exit=put_exit,
@@ -1260,6 +1297,24 @@ def record_exit_signal_and_sync_mongo(
             redis_client=redis_client,
             broker=strat_broker,
         )
+        if not published_keys:
+            try:
+                from common.storage import get_live_execution_state
+                snap_path = ACTIVE_SNAPSHOT_FILE if norm == "5day_strategy" else THURSDAY_SNAPSHOT_FILE
+                snap_obj = {}
+                if os.path.exists(snap_path):
+                    with open(snap_path, "r", encoding="utf-8") as sf:
+                        snap_obj = json.load(sf)
+                le = get_live_execution_state(snap_obj, fallback=strat)
+                skip_reason = "PAPER_ENTRY" if le.get("entry_mode") == "PAPER" else "LIVE_LEGS_ALREADY_CLOSED"
+                with strategy_lock(target):
+                    active_upd = load_active_strategies(filepath=target)
+                    sig_upd = active_upd.get(norm, {}).get("exit_signals", {}).get(cat)
+                    if isinstance(sig_upd, dict):
+                        sig_upd["execution_skipped_reason"] = skip_reason
+                        save_active_strategies(active_upd, filepath=target)
+            except Exception as exc_skip:
+                logger.debug("Could not annotate execution_skipped_reason: %s", exc_skip)
 
     # Get latest pricing context for event log row
     latest = strat.get("latest_ltp") or {}

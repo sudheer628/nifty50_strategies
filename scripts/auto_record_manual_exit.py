@@ -42,7 +42,13 @@ try:
         normalize_expiry,
     )
     from common.fsm_strategy import evaluate_fsm_tick
-    from common.storage import update_active_fsm_state, load_active_snapshot
+    from common.storage import (
+        get_live_execution_state,
+        is_live_leg_open,
+        load_active_snapshot,
+        update_active_fsm_state,
+        update_live_execution_state,
+    )
     from common import unified_strategy_store as uss
 except ImportError:
     # Allow standalone testing
@@ -180,25 +186,31 @@ def auto_record_manual_exit(
         logger.warning("[%s] %s", track, result["error"])
         return result
 
-    # Check FSM state
+    # Check live_execution ledger + Alpha FSM baseline (Alpha FSM is preserved untouched)
     fsm = snap.get("alpha_fsm") or {}
     fsm_leg = fsm.get(fsm_leg_key) or {}
-    current_status = fsm_leg.get("status", "UNKNOWN")
+    current_fsm_status = fsm_leg.get("status", "UNKNOWN")
+    live_exec = get_live_execution_state(snap, fallback={"broker": broker} if broker else None)
+    live_leg = live_exec.get(fsm_leg_key) or {}
+    current_live_status = str(live_leg.get("status") or "UNKNOWN").upper().strip()
 
-    result["fsm_status_before"] = current_status
-    result["fsm_buy_price"] = fsm_leg.get("buy_price")
+    result["fsm_status_before"] = current_fsm_status
+    result["live_status_before"] = current_live_status
+    result["fsm_buy_price"] = fsm_leg.get("buy_price") or snap.get(f"{leg_key}_buy_price")
 
-    if current_status in ("HARVESTED_CLOSED", "TRAILING_STOP_CLOSED", "SALVAGED_CLOSED", "MANUAL_CLOSED", "PROFIT_TARGET_CLOSED"):
-        result["info"] = f"Leg already closed with status {current_status}"
-        logger.info("[%s] %s %s already closed (%s)", track, strike, option_type, current_status)
+    if current_live_status in ("MANUAL_CLOSED", "BOT_CLOSED", "PAPER_ONLY"):
+        result["info"] = f"Leg already closed/paper-only in live_execution (live={current_live_status}, fsm={current_fsm_status})"
+        logger.info("[%s] %s %s already settled in live_execution (%s)", track, strike, option_type, current_live_status)
         result["success"] = True  # Already handled
         return result
 
-    # Get the buy price for P&L calculation
-    buy_price = float(fsm_leg.get("buy_price") or 0.0)
+    # Get the buy price for execution reference logging (never mixed into pure Alpha FSM P&L)
+    raw_buy_price = fsm_leg["buy_price"] if "buy_price" in fsm_leg else snap.get(f"{leg_key}_buy_price")
+    buy_price = float(raw_buy_price or 0.0)
     has_valid_fill = sell_price is not None and float(sell_price) > 0
     qty_str = f"qty={sell_qty}" if (sell_qty and int(sell_qty) > 0) else "qty=unknown"
-    leg_status = status_override or "MANUAL_CLOSED"
+    is_manual_override = status_override is None or str(status_override).upper().strip() == "MANUAL_CLOSED"
+    live_status_target = "MANUAL_CLOSED" if is_manual_override else "BOT_CLOSED"
     if exit_reason_override:
         exit_reason = exit_reason_override
         exit_price_val = round(float(sell_price), 2) if has_valid_fill else None
@@ -222,7 +234,7 @@ def auto_record_manual_exit(
 
     if dry_run:
         result["plan"] = {
-            "action": f"Would mark {leg_status}",
+            "action": f"Would mark live_execution.{fsm_leg_key}={live_status_target} (preserving alpha_fsm)",
             "realized_pnl_pts": realized_pnl,
             "realized_pnl_pct": realized_pnl_pct,
             "redis_exited_key": build_exited_qty_key(cycle, expiry_iso, strike, option_type, broker),
@@ -239,38 +251,34 @@ def auto_record_manual_exit(
         except Exception as e:
             result["redis_error"] = f"Redis unavailable: {e}"
             logger.error("[%s] Redis unavailable for manual exit recording: %s", track, e)
-            # Continue without Redis - we can still update FSM state
+            # Continue without Redis - we can still update live_execution state
 
-    # 1. Update FSM state
-    import copy
-    new_fsm = copy.deepcopy(fsm)
-    new_leg = new_fsm[fsm_leg_key]
-    new_leg.update({
-        "status": leg_status,
-        "exit_price": exit_price_val,
-        "exit_ts": sell_ts,
-        "exit_reason": exit_reason,
-        "realized_pnl": realized_pnl,
-        "is_estimated": (not has_valid_fill) or (buy_price <= 0) or (realized_pnl is None),
-    })
-
-    # Recompute overall FSM state
-    new_fsm, events = evaluate_fsm_tick(new_fsm, None, None, sell_ts)
-    result["fsm_state_after"] = new_fsm.get("state")
-    result["fsm_status_after"] = new_leg.get("status")
-    result["fsm_events"] = events
-
-    # Write FSM state
-    try:
-        if not update_active_fsm_state(new_fsm, filepath=snapshot_file):
-            result["error"] = "Failed to write FSM state"
-            return result
-        price_log = f"at ₹{exit_price_val:.2f}" if has_valid_fill else "(fill unavailable)"
-        logger.info("[%s] Updated FSM state for %s %s: MANUAL_CLOSED %s", track, strike, option_type, price_log)
-    except Exception as e:
-        result["error"] = f"Failed to write FSM state: {e}"
-        logger.error("[%s] Failed to write FSM state: %s", track, e)
+    # 1. Update separated live_execution ledger (NEVER overwrite alpha_fsm or close cycle early)
+    updated_live_exec = update_live_execution_state(
+        snapshot_file,
+        leg=option_type,
+        status=live_status_target,
+        exit_price=exit_price_val,
+        exit_ts=sell_ts,
+        exit_qty=int(sell_qty) if (sell_qty and int(sell_qty) > 0) else None,
+        exit_reason=exit_reason,
+        source="auto_detected" if is_manual_override else "bot_reconciled",
+        cycle_id=snap.get("cycle_id"),
+        broker=broker,
+    )
+    if updated_live_exec is None:
+        result["error"] = "Failed to write live_execution state"
+        logger.error("[%s] Failed to write live_execution state", track)
         return result
+    result["live_status_after"] = live_status_target
+    result["fsm_state_after"] = fsm.get("state")
+    result["fsm_status_after"] = current_fsm_status
+    result["alpha_fsm_preserved"] = True
+    price_log = f"at ₹{exit_price_val:.2f}" if has_valid_fill else "(fill unavailable)"
+    logger.info(
+        "[%s] Updated live_execution for %s %s: %s %s (alpha_fsm preserved at %s)",
+        track, strike, option_type, live_status_target, price_log, current_fsm_status,
+    )
 
     # 2. Record exited quantity in Redis (only when verified broker quantity is available)
     if r is not None and sell_qty and int(sell_qty) > 0:
@@ -338,39 +346,20 @@ def auto_record_manual_exit(
         strat = active.get(track) or {}
 
         if strat.get("cycle_id") == snap.get("cycle_id"):
-            # Update exit_signals
-            exits = strat.setdefault("exit_signals", {})
-            alpha = exits.setdefault("alpha_fsm", {})
-            alpha[f"{leg_key}_triggered"] = True
-            alpha[f"{leg_key}_status"] = "MANUAL_CLOSED"
-
-            # Record in manual_exits list
-            strat.setdefault("manual_exits", []).append({
-                "leg": leg,
-                "strike": strike,
-                "option_type": option_type,
-                "qty": int(sell_qty) if (sell_qty and int(sell_qty) > 0) else None,
-                "price": round(sell_price, 2) if sell_price is not None else None,
-                "timestamp": sell_ts,
-                "time_ist": _ts_to_ist_str(sell_ts),
-                "broker": broker,
-                "source": "auto_detected",
-            })
-
-            # Check if both legs are closed
-            c_st = new_fsm.get("call_leg", {}).get("status")
-            p_st = new_fsm.get("put_leg", {}).get("status")
-            terminal_statuses = ("HARVESTED_CLOSED", "TRAILING_STOP_CLOSED", "SALVAGED_CLOSED", "MANUAL_CLOSED", "PROFIT_TARGET_CLOSED")
-            both_legs_closed = (c_st in terminal_statuses and p_st in terminal_statuses)
-            if both_legs_closed:
-                strat["status"] = "closed"
-                try:
-                    from common.storage import mark_active_cycle_closed
-                    mark_active_cycle_closed(filepath=snapshot_file)
-                    result["cycle_closed"] = True
-                    logger.info("[%s] All legs closed. Marked active cycle as CLOSED in %s", track, snapshot_file)
-                except Exception as e_close:
-                    logger.warning("[%s] Failed to mark snapshot closed: %s", track, e_close)
+            strat["live_execution"] = updated_live_exec
+            if is_manual_override:
+                # Record manual broker sell separately from pure strategy exit_signals.alpha_fsm
+                strat.setdefault("manual_exits", []).append({
+                    "leg": leg,
+                    "strike": strike,
+                    "option_type": option_type,
+                    "qty": int(sell_qty) if (sell_qty and int(sell_qty) > 0) else None,
+                    "price": round(sell_price, 2) if sell_price is not None else None,
+                    "timestamp": sell_ts,
+                    "time_ist": _ts_to_ist_str(sell_ts),
+                    "broker": broker,
+                    "source": "auto_detected",
+                })
 
             strat["updated_ts"] = int(datetime.now(tz=timezone.utc).timestamp())
             active[track] = strat
@@ -396,12 +385,11 @@ def auto_record_manual_exit(
             pattern = f"fno:{broker}:enabled:{cycle}:*"
             remaining = [k for k in r.scan_iter(pattern, count=20) if r.get(k)]
 
-            c_st = new_fsm.get("call_leg", {}).get("status")
-            p_st = new_fsm.get("put_leg", {}).get("status")
-            terminal_statuses = ("HARVESTED_CLOSED", "TRAILING_STOP_CLOSED", "SALVAGED_CLOSED", "MANUAL_CLOSED", "PROFIT_TARGET_CLOSED")
-            both_legs_closed = (c_st in terminal_statuses and p_st in terminal_statuses)
+            c_live_st = str((updated_live_exec.get("call_leg") or {}).get("status") or "").upper()
+            p_live_st = str((updated_live_exec.get("put_leg") or {}).get("status") or "").upper()
+            both_live_legs_closed = (c_live_st != "OPEN" and p_live_st != "OPEN")
 
-            if (not remaining) or both_legs_closed:
+            if (not remaining) or both_live_legs_closed:
                 gate_key = "ORDERS_LIVE_TUE" if cycle == "tue" else "ORDERS_LIVE_THU"
                 r.set(gate_key, "0")
                 r.set(f"fno:orders_live:{'tuesday' if cycle == 'tue' else 'thursday'}", "0")
@@ -584,14 +572,28 @@ def reconcile_broker_positions_with_snapshot(
         result["reason"] = "snapshot_already_closed"
         return result
 
+    active_broker = _resolve_active_broker(track, broker=broker, snap=snap, redis_client=redis_client)
+    result["broker"] = active_broker
+
+    if active_broker == "paper" or str(snap.get("entry_status") or "").upper().strip() == "PAPER_ENTRY":
+        result["reason"] = "paper_mode"
+        return result
+
+    broker_fallback = {"broker": active_broker}
+    live_exec = get_live_execution_state(snap, fallback=broker_fallback)
+    if str(live_exec.get("entry_mode") or "").upper() != "LIVE":
+        result["reason"] = "paper_mode"
+        return result
+
     fsm = snap.get("alpha_fsm") or {}
     call_leg = fsm.get("call_leg") or {}
     put_leg = fsm.get("put_leg") or {}
+    live_call_open = is_live_leg_open(snap, "CE", fallback=broker_fallback)
+    live_put_open = is_live_leg_open(snap, "PE", fallback=broker_fallback)
 
-    # If neither leg is ACTIVE, nothing to reconcile
-    active_legs_exist = (call_leg.get("status") == "ACTIVE") or (put_leg.get("status") == "ACTIVE")
-    if not active_legs_exist:
-        result["reason"] = "no_active_legs"
+    # If neither live leg is OPEN, nothing to reconcile at broker
+    if not (live_call_open or live_put_open):
+        result["reason"] = "no_open_live_legs"
         return result
 
     snapshot_contracts = _snapshot_cycle_contracts(snap, track)
@@ -600,13 +602,6 @@ def reconcile_broker_positions_with_snapshot(
         logger.warning("[%s] Reconciliation aborted: active snapshot has incomplete contract identity", track)
         return result
     snap_expiry = snapshot_contracts[0]["expiry"]
-
-    active_broker = _resolve_active_broker(track, broker=broker, snap=snap, redis_client=redis_client)
-    result["broker"] = active_broker
-
-    if active_broker == "paper":
-        result["reason"] = "paper_mode"
-        return result
 
     # Retrieve broker token
     try:
@@ -659,7 +654,7 @@ def reconcile_broker_positions_with_snapshot(
 
     open_positions = list(long_pos or []) + list(short_pos or [])
     for leg_type, strike, opt_type, fsm_leg in legs_to_check:
-        if fsm_leg.get("status") != "ACTIVE":
+        if not is_live_leg_open(snap, opt_type, fallback=broker_fallback):
             continue
         for pos in open_positions:
             if abs(_position_quantity(pos)) <= 0:
@@ -705,7 +700,7 @@ def reconcile_broker_positions_with_snapshot(
                 return result
 
     for leg_type, strike, opt_type, fsm_leg in legs_to_check:
-        if strike is None or fsm_leg.get("status") != "ACTIVE":
+        if strike is None or not is_live_leg_open(snap, opt_type, fallback=broker_fallback):
             continue
 
         # Check if matching contract exists in open positions (both long and short: any abs(qty) > 0)
@@ -831,10 +826,9 @@ def reconcile_broker_positions_with_snapshot(
         other_has_contract = False
         try:
             other_snap = load_active_snapshot(filepath=other_snap_file)
-            if other_snap and other_snap.get("status") != "closed":
-                other_fsm = other_snap.get("alpha_fsm") or {}
-                other_leg = other_fsm.get("call_leg" if opt_type == "CE" else "put_leg") or {}
-                if other_leg.get("status") == "ACTIVE":
+            if other_snap and other_snap.get("status") != "closed" and str(other_snap.get("entry_status") or "").upper().strip() != "PAPER_ENTRY":
+                other_leg_open = is_live_leg_open(other_snap, opt_type, fallback={"broker": other_snap.get("broker") or ("upstox" if other_track == "5day_strategy" else "angelone")})
+                if other_leg_open:
                     # Verify EXACT contract identity match: strike, expiry, and broker
                     o_strike = other_snap.get("call_strike" if opt_type == "CE" else "put_strike")
                     o_exp = other_snap.get("expiry_date") or other_snap.get("expiry")

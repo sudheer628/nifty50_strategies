@@ -65,31 +65,28 @@
 
 ---
 
-### Rule 5: User Manual Single-Leg SELL Reconciliation
-* **Operator Manual Action Respected**: The operator frequently monitors positions and may manually sell one leg via the broker app (e.g. Upstox mobile/web).
-* **Automatic Detection**:
-  - The auto-reconciler (`scripts/auto_record_manual_exit.py`) and periodic collector runs check live broker positions.
-  - When the broker position for a contract becomes flat (net qty = 0) while Alpha FSM has it as `ACTIVE`:
+### Rule 5: User Manual Single-Leg SELL Reconciliation (`live_execution` Isolation)
+* **Operator Manual Action Respected**: The operator frequently monitors positions and may manually sell one leg via the broker app or `scalper-pro`.
+* **Separated Ledger (`live_execution` vs `alpha_fsm`)**:
+  - `snapshot["live_execution"]` tracks real broker execution state (`OPEN` / `MANUAL_CLOSED` / `BOT_CLOSED` / `PAPER_ONLY`), completely decoupled from `snapshot["alpha_fsm"]`.
+  - When the broker position for a live `OPEN` contract becomes flat (net qty = 0) while no bot exit order filled:
     1. Verifies exact contract identity match (same strike, expiry, and broker).
-    2. Identifies the manual sell trade in the broker order book to extract exact fill price, timestamp, and quantity.
-    3. Updates SQLite DB and snapshot state: that leg becomes `MANUAL_CLOSED` with realized P&L.
-    4. Purges any Redis authorization keys and trailing state keys for that leg.
-* **Remaining Leg Monitoring**:
-  - The other leg remains `ACTIVE`.
-  - Alpha FSM continues evaluating tick-by-tick market conditions for the surviving leg.
-  - The 20% combined strangle target is automatically **suppressed** because one leg is closed (`both_legs_active == False`).
+    2. Identifies the manual sell fill in the broker order book (recorded purely in `live_execution[leg] = "MANUAL_CLOSED"` and `manual_exits`).
+    3. Purges any Redis authorization keys and trailing state keys for that sold leg so **no duplicate broker SELL** can ever fire.
+    4. Leaves `alpha_fsm` strictly untouched (`ACTIVE`) so pure strategy P&L calculation across Alpha FSM, 20% Peak, Cycle PL, and AI Skill Exit continues unaffected.
+* **Surviving Live Leg & Pure Paper Strategy P&L**:
+  - Any signal emitted for the manually closed leg is recorded in pure strategy telemetry/P&L without publishing a Redis broker key (`publish_exit_authorization_to_redis` gates strictly on `live_execution[leg] == "OPEN"`).
+  - If Alpha FSM, 20% Peak, or `cycle_pl_monitor` triggers while the other leg is still `OPEN`, strategy P&L is recorded cleanly and **only the surviving `OPEN` leg** is squared off at the broker (`BOT_CLOSED`).
+  - Manual broker sell prices are **never** mixed into `alpha_fsm`, `paper_target_exit`, `cycle_pl_monitor` trigger math, or Portal strategy P&L.
 
 ---
 
-### Rule 6: User Manual Both-Legs SELL / Double-Exit Safety
-* **Full Manual Square-Off**: If the operator manually sells **both legs** (or if the 20% target closes both legs):
-  1. Both legs transition to terminal state (`MANUAL_CLOSED` or `PROFIT_TARGET_CLOSED`).
-  2. The cycle is marked `closed` in `strategy_buy_snapshots` and `active_strategies.json`.
-  3. All authorization keys and trailing state keys for both legs are purged from Redis.
-* **Double-Exit Safety**:
-  - Alpha FSM and background monitors continue running for telemetry and logging.
-  - Because broker net positions are 0 and legs are terminal, **no real broker orders will ever be placed again**.
-  - The 20% profit logic will never attempt to re-exit already closed positions.
+### Rule 6: User Manual Both-Legs SELL & Full Paper Continuity (`PAPER_ENTRY` / Post-Exit)
+* **Full Manual Square-Off or Automated 20% / Paper-Mode Entry**:
+  1. When `LIVE_BUY_TRIGGER_*=false` (`PAPER_ENTRY`), `live_execution` initializes as `PAPER_ONLY` on both legs — zero broker exit orders or Redis authorizations are ever issued.
+  2. If the operator manually sells **both legs** on a `FILLED` live cycle:
+     - Both `live_execution` legs become `MANUAL_CLOSED`, all Redis exit/trailing keys are purged, and `ORDERS_LIVE_*` resets to `"0"` — **zero broker SELL orders can ever fire again**.
+  3. **Continuous Strategy Evaluation Until Monday Close**: `snapshot["status"]` stays `"ongoing"` through Monday cycle close (`run_weekly_close.py` / `run_thursday_close.py`) even after both `live_execution` legs close or +20% triggers (`paper_target_exit`), so hourly collectors, Alpha FSM, 20% Peak, `cycle_pl_monitor`, and `sentinel-hermes` continue recording complete pure strategy P&L for Portal comparison.
 
 ---
 
@@ -100,40 +97,39 @@ flowchart TD
     Start(["Start Day 09:30-10:45 IST (1-Min Scan)"]) --> B1{"Check 1: Cycle Idempotency<br/>(Snapshot / PENDING_SUBMIT / Order Book / Net Pos)"}
     
     B1 -->|Already Entered, Closed, or Open Pos| SkipBuy["ABORT BUY: Cycle already entered/closed"]
-    B1 -->|Clean & LIVE_BUY_TRIGGER=true| DeltaCheck{"ITM1 |CE_delta + PE_delta| <= 0.02<br/>in signals_data_YYYY_MM.db?"}
+    B1 -->|"Clean (LIVE_BUY_TRIGGER=true or false)"| DeltaCheck{"ITM1 |CE_delta + PE_delta| <= 0.02<br/>in signals_data_YYYY_MM.db?"}
     DeltaCheck -->|"No (Skip Minute; Cutoff >10:45 = SKIPPED_DELTA_WINDOW)"| SkipBuy
-    DeltaCheck -->|Yes| ExecBuy["Execute Paired BUY via Track Broker<br/>Reserve PENDING_SUBMIT -> Save strategy_buy_snapshots<br/>NO Redis Exit Keys Created"]
+    DeltaCheck -->|Yes| ExecBuy["Lock Strategy Cycle (LIVE=FILLED or PAPER_ENTRY)<br/>Init alpha_fsm=ACTIVE + live_execution=(OPEN or PAPER_ONLY)<br/>NO Redis Exit Keys Created"]
     
-    SkipBuy --> Loop["Continuous Tick Loop (Collector / Monitor)"]
+    SkipBuy --> Loop["Continuous Tick Loop Through Monday Close"]
     ExecBuy --> Loop
 
-    subgraph MonitorLoop["Continuous Monitoring & Exit Flow"]
-        Loop --> Recon["Step 1: Check Live Broker Positions<br/>(reconcile_broker_positions_with_snapshot)"]
-        
-        Recon --> MCheck{"Did Operator Manually<br/>Sell Leg at Broker?"}
-        MCheck -->|Yes: Single Leg| LegManual["Mark Sold Leg = MANUAL_CLOSED in DB<br/>Purge Redis Auth Keys for Sold Leg<br/>Leave Other Leg ACTIVE"]
-        MCheck -->|Yes: Both Legs| BothManual["Mark Both Legs = MANUAL_CLOSED<br/>Mark Cycle CLOSED in DB<br/>Purge All Redis Keys"]
-        MCheck -->|No Manual Sell| StateCheck{"Examine Leg Statuses"}
+    subgraph MonitorLoop["Dual-Track Execution & Pure Strategy Monitoring Loop"]
+        Loop --> Recon{"Live entry & any<br/>live_execution OPEN?"}
+        Recon -->|Yes| BrokerChk["Reconcile Broker Positions<br/>(reconcile_broker_positions_with_snapshot)"]
+        Recon -->|No / PAPER_ENTRY| StateCheck{"Evaluate Pure Strategy P&L<br/>(alpha_fsm + Market LTPs)"}
 
-        LegManual --> StateCheck
-        BothManual --> Complete["Trading Complete: Zero Broker Orders Placed"]
+        BrokerChk --> MCheck{"Did Operator Manually<br/>Sell Leg at Broker?"}
+        MCheck -->|Yes| MarkLive["Mark live_execution[leg] = MANUAL_CLOSED<br/>Purge Redis Auth Keys for Sold Leg<br/>Keep alpha_fsm & status=ongoing Intact"]
+        MCheck -->|No| StateCheck
+        MarkLive --> StateCheck
 
         StateCheck --> OpenWin{"Opening Volatility Window?<br/>(09:15-09:35 IST default)"}
 
-        OpenWin -->|"YES (cycle_pl_monitor owns exit)"| OpenLegs{"Active Legs Count?"}
-        OpenLegs -->|2 Active| OpenDual{"Combined P&L > 30.0%?"}
-        OpenLegs -->|1 Active| OpenSingle{"Open Leg P&L >= 50.0%?"}
-        OpenDual -->|YES| ClosePT["LOCK PROFITS: Cancel Open Orders<br/>Sequential MARKET SELL -> PROFIT_TARGET_CLOSED"]
+        OpenWin -->|"YES (cycle_pl_monitor owns exit)"| OpenLegs{"Pure alpha_fsm Active Legs?"}
+        OpenLegs -->|2 Active| OpenDual{"Strategy Combined P&L > 30.0%?"}
+        OpenLegs -->|1 Active| OpenSingle{"Open Alpha Leg P&L >= 50.0%?"}
+        OpenDual -->|YES| RecordPT["Record paper_target_exit<br/>Square Off ONLY live_execution==OPEN Legs (BOT_CLOSED)<br/>Keep Collectors Running Until Monday"]
         OpenDual -->|NO| KeepHolding
-        OpenSingle -->|YES| ClosePT
+        OpenSingle -->|YES| RecordPT
         OpenSingle -->|NO| KeepHolding
 
-        OpenWin -->|NO: Regular Hours 09:36+ IST| TwoActive{"Are BOTH Legs<br/>Still ACTIVE?"}
+        OpenWin -->|NO: Regular Hours 09:36+ IST| TwoActive{"Are BOTH alpha_fsm Legs<br/>Still ACTIVE?"}
 
-        TwoActive -->|YES| Target20{"Check Combined Strangle Peak:<br/>Combined P&L >= 20.0%?"}
+        TwoActive -->|YES| Target20{"Check Combined Strangle Peak:<br/>Strategy P&L >= 20.0%?"}
         TwoActive -->|NO: One Leg Closed| AlphaFSM["Evaluate Alpha FSM on Remaining ACTIVE Leg"]
 
-        Target20 -->|YES: +20% Reached| Close20["LOCK PROFITS: Cycle Square-Off / Publish EXIT_BOTH<br/>-> PROFIT_TARGET_CLOSED"]
+        Target20 -->|YES: +20% Reached| Record20["Record paper_target_exit + peak_20pct<br/>Publish Redis Auth ONLY for live_execution==OPEN Legs<br/>Keep Alpha FSM & Collectors Running"]
         Target20 -->|NO| AlphaFSM
 
         AlphaFSM --> PivotAdv{"Pivot Advisory Active?<br/>(PIVOT_ACCEL_ENABLED=true)"}
@@ -143,16 +139,17 @@ flowchart TD
         AdvFSM --> FSMTrigger{"Alpha FSM Exit Triggered?<br/>- Harvest (+50% profit)<br/>- Trailing Stop Hit<br/>- Salvage Stop Hit"}
         StdFSM --> FSMTrigger
 
-        FSMTrigger -->|YES| AuthLeg["Transition Leg to TERMINAL State<br/>(HARVESTED_CLOSED / TRAILING_STOP_CLOSED / SALVAGED_CLOSED)<br/>Publish Redis Auth: mode=immediate<br/>Exit Manager executes Immediate Market SELL"]
-        FSMTrigger -->|NO| KeepHolding["Retain Leg as ACTIVE<br/>Update Peak LTP & Trailing SL Math<br/>NO Redis Keys Created (Exit Manager Skips)"]
+        FSMTrigger -->|YES| AuthGate{"Is Triggered Leg<br/>live_execution == OPEN?"}
+        AuthGate -->|Yes| AuthLeg["Update alpha_fsm Pure P&L<br/>Publish Redis Auth -> Immediate Market SELL -> BOT_CLOSED"]
+        AuthGate -->|"No (PAPER_ONLY / MANUAL_CLOSED / BOT_CLOSED)"| PaperOnly["Update alpha_fsm Pure P&L Only<br/>Skip Redis Auth (Zero Broker Order)"]
+        FSMTrigger -->|NO| KeepHolding["Retain alpha_fsm Leg ACTIVE<br/>Update Peak LTP & Trailing SL Math"]
     end
 
-    ClosePT --> Complete
-    Close20 --> Complete
-    AuthLeg --> CheckCycleEnd{"Are Both Legs Now Closed?"}
+    RecordPT --> Loop
+    Record20 --> Loop
+    AuthLeg --> Loop
+    PaperOnly --> Loop
     KeepHolding --> Loop
-    CheckCycleEnd -->|YES| Complete
-    CheckCycleEnd -->|NO| Loop
 ```
 
 ---
@@ -180,8 +177,8 @@ The current codebase has been verified against all 6 rules:
 2. **Rule 2 (Three-Tier Exit Hierarchy)**: Verified in `scripts/cycle_pl_monitor.py` (Tier 0 opening volatility rules + Tier 1 combined square-off), `common/profit_monitor.py` (20% strangle lock with `defer_opening_window`), `common/calendar_utils.py:is_opening_volatility_window_ist()`, and `common/fsm_strategy.py` (Tier 2 Alpha FSM leg exits). Verified by unit tests in `tests/test_cycle_pl_monitor.py`, `tests/test_profit_target_exit.py`, and `tests/test_calendar_utils.py`.
 3. **Rule 3 (Absolute Exit Authorization Gating)**: Verified in `scripts/Tuesday-Fno-Exit-Orders-V1.py` and `scripts/Thursday-Fno-Exit-Orders-V1.py` (including opening-window deferral guard). Unauthorized legs receive `authorization_skipped`. Pre-authorizations in `register_manual_entry.py` are removed.
 4. **Rule 4 (Pivot Advisory)**: Verified in `common/fsm_strategy.py:258` (`pivot_accel_enabled: bool = False`) and `config.py`. Shadow telemetry active; live acceleration only if explicitly enabled. Verified by unit tests in `tests/test_fsm_pivot_acceleration.py`.
-5. **Rule 5 (Single Leg Manual Exit)**: Verified in `scripts/auto_record_manual_exit.py:180-310`. Exact contract identity match (`strike`, `expiry`, `broker`) prevents false cross-track misattributions. The active surviving leg remains under Alpha FSM. Verified by unit tests in `tests/test_broker_manual_exit_reconciliation.py`.
-6. **Rule 6 (Both Legs Manual Exit)**: Verified in `scripts/auto_record_manual_exit.py:360-375` (`both_legs_closed` marks cycle `closed` in DB). Exit managers and 20% profit monitor detect zero net position / closed cycle and suppress duplicate broker orders.
+5. **Rule 5 (Single Leg Manual Exit & `live_execution` Isolation)**: Verified in `scripts/auto_record_manual_exit.py` and `scripts/mark_manual_exit.py`. Manual sells update `live_execution[leg] = "MANUAL_CLOSED"` and purge Redis exit keys without mutating `alpha_fsm`. Exact contract identity match (`strike`, `expiry`, `broker`) prevents cross-track misattributions, and `publish_exit_authorization_to_redis()` suppresses Redis keys for non-`OPEN` legs.
+6. **Rule 6 (Full Manual / Paper Continuity)**: Verified across `common/storage.py`, `common/profit_monitor.py`, `scripts/cycle_pl_monitor.py`, and `sentinel-hermes/mongo_derivative_store.py`. `PAPER_ENTRY` cycles and manually closed live cycles retain `snapshot["status"] = "ongoing"` through Monday close so Alpha FSM, 20% Peak (`paper_target_exit`), Cycle PL, and AI Skill Exit complete full pure-strategy tracking with zero duplicate broker SELL orders.
 
 ---
 

@@ -100,11 +100,16 @@ def _ro_connect(db_path: str) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
 
 
-def find_latest_cycle(track: str, cycle_id: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
-    """Return (db_path, buy_snapshot_row) for the newest FILLED cycle of the track."""
+def find_latest_cycle(
+    track: str,
+    cycle_id: Optional[str] = None,
+    include_paper: bool = True,
+) -> Tuple[str, Dict[str, Any]]:
+    """Return (db_path, buy_snapshot_row) for the newest active/entered cycle of the track."""
     spec = TRACKS[track]
     strategy_names = tuple(spec.get("strategy_names") or (spec["strategy_name"],))
     placeholders = ",".join("?" for _ in strategy_names)
+    status_clause = "entry_status IN ('FILLED', 'PAPER_ENTRY')" if include_paper else "entry_status = 'FILLED'"
     best: Optional[Tuple[Tuple[int, str], str, Dict[str, Any]]] = None
     for db_path in glob.glob(os.path.join(SQLITE_DIR, spec["db_glob"])):
         try:
@@ -120,7 +125,7 @@ def find_latest_cycle(track: str, cycle_id: Optional[str] = None) -> Tuple[str, 
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    f"SELECT * FROM strategy_buy_snapshots WHERE strategy_name IN ({placeholders}) AND entry_status = 'FILLED'",
+                    f"SELECT * FROM strategy_buy_snapshots WHERE strategy_name IN ({placeholders}) AND {status_clause}",
                     strategy_names,
                 ).fetchall()
         except sqlite3.Error:
@@ -432,6 +437,8 @@ def evaluate_cycle(track: str, broker_name: Optional[str] = None, cycle_id: Opti
         raise InsufficientData(f"Unknown track {track!r}")
     spec = TRACKS[track]
     db_path, row = find_latest_cycle(track, cycle_id)
+    if str(row.get("entry_status") or "").upper().strip() == "PAPER_ENTRY":
+        return evaluate_strategy_pl(track, db_path, row, broker_view=broker_view)
     broker_name = (broker_name or row.get("broker") or "upstox").lower()
     expiry = str(row["expiry_date"])
     cycle = str(row["cycle_id"])
@@ -801,6 +808,146 @@ def _cancel_and_confirm(view: "BrokerView", orders: List[Dict[str, Any]]) -> Dic
             "confirmed": all(v == "cancelled" for v in final.values())}
 
 
+def _market_ltps_for_strategy(
+    expiry: str,
+    call_strike: int,
+    put_strike: int,
+    broker_view: Optional["BrokerView"] = None,
+    row: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[float], Optional[float], str, str, str, str]:
+    """Fetch pure market LTPs for CALL and PUT without mixing broker manual sell fills."""
+    call_tok = ""
+    call_sym = ""
+    put_tok = ""
+    put_sym = ""
+    call_ltp = None
+    put_ltp = None
+
+    if broker_view is not None and row is not None:
+        for opt, strike, setter in (("CE", call_strike, "call"), ("PE", put_strike, "put")):
+            oid = str(row.get(f"{setter}_order_id") or "")
+            ord_obj = broker_view.order_by_id(oid) if oid else None
+            pos_obj = broker_view.position_for(
+                instrument_token=str((ord_obj or {}).get("instrument_token") or ""),
+                strike=strike,
+                opt_type=opt,
+                expiry=expiry,
+            )
+            tok = str((ord_obj or {}).get("instrument_token") or (pos_obj or {}).get("instrument_token") or "")
+            sym = str((ord_obj or {}).get("trading_symbol") or (pos_obj or {}).get("trading_symbol") or (pos_obj or {}).get("tradingsymbol") or "")
+            ltp_val = broker_view.ltp(tok, sym) if (tok or sym) else None
+            if setter == "call":
+                call_tok, call_sym, call_ltp = tok, sym, ltp_val
+            else:
+                put_tok, put_sym, put_ltp = tok, sym, ltp_val
+
+    if call_ltp is None or put_ltp is None or call_ltp <= 0 or put_ltp <= 0:
+        try:
+            from common.angelone_client import get_nifty_option_chain
+            from common.expiry import format_expiry_angelone
+
+            exp_dt = datetime.strptime(str(expiry), "%Y%m%d").date() if "-" not in str(expiry) else datetime.strptime(str(expiry)[:10], "%Y-%m-%d").date()
+            chain = get_nifty_option_chain(format_expiry_angelone(exp_dt), int(call_strike), int(put_strike)) or {}
+            c_node = chain.get("call") or {}
+            p_node = chain.get("put") or {}
+            if call_ltp is None or call_ltp <= 0:
+                call_ltp = float(c_node.get("ltp") or 0) or None
+            if put_ltp is None or put_ltp <= 0:
+                put_ltp = float(p_node.get("ltp") or 0) or None
+            call_sym = call_sym or str(c_node.get("symbol") or f"NIFTY{call_strike}CE")
+            put_sym = put_sym or str(p_node.get("symbol") or f"NIFTY{put_strike}PE")
+        except Exception as exc:
+            logger.debug("[CYCLE-PL] Market option chain quote lookup failed: %s", exc)
+
+    return call_ltp, put_ltp, call_tok, call_sym, put_tok, put_sym
+
+
+def evaluate_strategy_pl(
+    track: str,
+    db_path: str,
+    row: Dict[str, Any],
+    snapshot: Optional[Dict[str, Any]] = None,
+    broker_view: Optional["BrokerView"] = None,
+) -> Dict[str, Any]:
+    """Compute pure strategy P&L ignoring any manual live broker exits.
+
+    Uses only strategy entry buy prices, Alpha FSM leg state, and live market LTPs.
+    """
+    cycle = str(row["cycle_id"])
+    expiry = str(row["expiry_date"])
+    snap = snapshot if snapshot is not None else (_load_active_snapshot(track, cycle) or {})
+    fsm = (snap.get("alpha_fsm") or {}) if isinstance(snap, dict) else {}
+
+    call_strike = int(row.get("call_strike") or snap.get("call_strike") or 0)
+    put_strike = int(row.get("put_strike") or snap.get("put_strike") or 0)
+    call_buy = _f(row.get("call_buy_price") or snap.get("call_buy_price"))
+    put_buy = _f(row.get("put_buy_price") or snap.get("put_buy_price"))
+    if call_strike <= 0 or put_strike <= 0 or call_buy <= 0 or put_buy <= 0:
+        raise InsufficientData(f"{cycle}: incomplete strategy strike/buy price in DB or snapshot")
+
+    lot_size = int(_f(row.get("lot_size") or snap.get("lot_size") or 65))
+    default_lots = 2 if track == "tuesday" else 1
+    qty = int(_f(row.get("entry_qty") or snap.get("entry_qty") or (default_lots * lot_size)))
+    if qty <= 0:
+        qty = default_lots * lot_size
+
+    c_ltp, p_ltp, c_tok, c_sym, p_tok, p_sym = _market_ltps_for_strategy(
+        expiry, call_strike, put_strike, broker_view=broker_view, row=row
+    )
+
+    legs_out: Dict[str, Any] = {}
+    total_pl = 0.0
+    total_cost = 0.0
+    for leg_name, opt_type, key_prefix, strike, buy_px, ltp_val, tok, sym in (
+        ("CALL", "CE", "call", call_strike, call_buy, c_ltp, c_tok, c_sym),
+        ("PUT", "PE", "put", put_strike, put_buy, p_ltp, p_tok, p_sym),
+    ):
+        fsm_leg = fsm.get(f"{key_prefix}_leg") if isinstance(fsm, dict) else {}
+        fsm_status = str((fsm_leg or {}).get("status") or "ACTIVE").upper().strip()
+        is_fsm_closed = fsm_status in ("HARVESTED_CLOSED", "TRAILING_STOP_CLOSED", "SALVAGED_CLOSED", "PROFIT_TARGET_CLOSED", "CLOSED")
+        if is_fsm_closed and _f((fsm_leg or {}).get("exit_price")) > 0:
+            val = value_leg(qty, buy_px, 0, None, [], _f(fsm_leg.get("exit_price")))
+            leg_status = "SOLD"
+        else:
+            val = value_leg(qty, buy_px, qty, ltp_val, [], None)
+            leg_status = "OPEN"
+        val.update({
+            "leg": leg_name,
+            "strike": strike,
+            "opt_type": opt_type,
+            "symbol": sym or f"NIFTY{strike}{opt_type}",
+            "order_id": str(row.get(f"{key_prefix}_order_id") or ""),
+            "instrument_token": tok,
+            "qty_source": "strategy_snapshot",
+            "status": leg_status,
+            "sold_source": "alpha_fsm" if is_fsm_closed else None,
+        })
+        legs_out[leg_name] = val
+        total_pl += val["leg_pl"]
+        total_cost += val["cost"]
+
+    return {
+        "track": track,
+        "cycle_id": cycle,
+        "expiry": expiry,
+        "broker": str(row.get("broker") or snap.get("broker") or "paper").lower(),
+        "entry_status": str(row.get("entry_status") or snap.get("entry_status") or "").upper(),
+        "db_path": db_path,
+        "timestamp_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+        "legs": legs_out,
+        "total_pl": round(total_pl, 2),
+        "total_cost": round(total_cost, 2),
+        "total_pl_pct": round(total_pl / total_cost * 100, 2) if total_cost else 0.0,
+        "currency_note": "Pure strategy P&L ignoring any manual broker exits",
+        "warnings": [],
+    }
+
+
+def _snapshot_path_for_track(track: str) -> str:
+    fname = "current_week_buy.json" if track == "tuesday" else "current_thursday_buy.json"
+    return os.path.join(SQLITE_DIR, fname)
+
+
 def run_profit_exit(track: str, threshold_pct: Optional[float] = None, execute: bool = False,
                     broker_name: Optional[str] = None, cycle_id: Optional[str] = None,
                     now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -814,15 +961,46 @@ def run_profit_exit(track: str, threshold_pct: Optional[float] = None, execute: 
         return {"action": "skipped_market_holiday", "track": track,
                 "note": "Redis is_market_holiday=yes; no broker calls made"}
 
-    db_path, row = find_latest_cycle(track, cycle_id)
-    broker_name = (broker_name or row.get("broker") or "upstox").lower()
-    view = BrokerView(broker_name)
-    result = evaluate_cycle(track, broker_name=broker_name, cycle_id=cycle_id, broker_view=view)
+    db_path, row = find_latest_cycle(track, cycle_id, include_paper=True)
+    entry_status = str(row.get("entry_status") or "").upper().strip()
+    broker_name = (broker_name or row.get("broker") or "paper").lower().strip()
+    snap = _load_active_snapshot(track, str(row["cycle_id"])) or {}
+    snap_path = _snapshot_path_for_track(track)
 
-    # 1. Orders on this cycle's legs (anything else at the broker is ignored).
-    tokens = {l["instrument_token"] for l in result["legs"].values() if l["instrument_token"]}
-    symbols = {str(l["symbol"]).upper() for l in result["legs"].values() if l["symbol"]}
-    open_orders = open_cycle_orders(view, tokens, symbols)
+    from common.storage import get_live_execution_state, is_live_leg_open, record_paper_target_exit
+
+    live_exec = get_live_execution_state(snap, fallback=row)
+    is_paper_cycle = (
+        entry_status == "PAPER_ENTRY"
+        or broker_name in ("paper", "simulation", "")
+        or str(live_exec.get("entry_mode") or "").upper() == "PAPER"
+    )
+    has_manual_or_bot_override = any(
+        str((live_exec.get(k) or {}).get("status") or "").upper() in ("MANUAL_CLOSED", "BOT_CLOSED")
+        for k in ("call_leg", "put_leg")
+    )
+
+    view: Optional[BrokerView] = None
+    open_orders: List[Dict[str, Any]] = []
+    if is_paper_cycle:
+        result = evaluate_strategy_pl(track, db_path, row, snapshot=snap, broker_view=None)
+    elif has_manual_or_bot_override:
+        view = BrokerView(broker_name)
+        result = evaluate_strategy_pl(track, db_path, row, snapshot=snap, broker_view=view)
+        open_live_opts = {
+            opt for opt in ("CE", "PE")
+            if is_live_leg_open(snap, opt, fallback=row)
+        }
+        tokens = {l["instrument_token"] for l in result["legs"].values() if l["instrument_token"] and l["opt_type"] in open_live_opts}
+        symbols = {str(l["symbol"]).upper() for l in result["legs"].values() if l["symbol"] and l["opt_type"] in open_live_opts}
+        if tokens or symbols:
+            open_orders = open_cycle_orders(view, tokens, symbols)
+    else:
+        view = BrokerView(broker_name)
+        result = evaluate_cycle(track, broker_name=broker_name, cycle_id=cycle_id, broker_view=view)
+        tokens = {l["instrument_token"] for l in result["legs"].values() if l["instrument_token"]}
+        symbols = {str(l["symbol"]).upper() for l in result["legs"].values() if l["symbol"]}
+        open_orders = open_cycle_orders(view, tokens, symbols)
 
     # 2. Evaluate exit threshold (09:15-09:35 IST opening rule vs regular hours).
     plan = plan_profit_exit(result, threshold_pct, now=now)
@@ -834,6 +1012,7 @@ def run_profit_exit(track: str, threshold_pct: Optional[float] = None, execute: 
     out: Dict[str, Any] = {
         "cycle_id": result["cycle_id"],
         "track": track,
+        "execution_mode": "PAPER" if is_paper_cycle else "LIVE",
         "window": window_label,
         "open_legs": open_legs_cnt,
         "threshold_pct": eff_threshold,
@@ -841,16 +1020,48 @@ def run_profit_exit(track: str, threshold_pct: Optional[float] = None, execute: 
         "combined_pl_pct": result["total_pl_pct"],
         "plan": plan,
         "open_cycle_orders": open_orders,
-        "mode": "execute" if execute else "dry_run",
+        "mode": "execute" if (execute and not is_paper_cycle) else ("paper" if is_paper_cycle else "dry_run"),
     }
     logger.info(
-        "[CYCLE-PL][%s] cycle=%s broker=%s window=%s open_legs=%d eval_pl=%.2f%% combined_pl=%.2f%% threshold=%.2f%% action=%s reason=%s",
-        track.upper(), result["cycle_id"], broker_name, window_label, open_legs_cnt,
+        "[CYCLE-PL][%s] cycle=%s broker=%s mode=%s window=%s open_legs=%d eval_pl=%.2f%% combined_pl=%.2f%% threshold=%.2f%% action=%s reason=%s",
+        track.upper(), result["cycle_id"], broker_name, out["execution_mode"], window_label, open_legs_cnt,
         evaluated_pct, result["total_pl_pct"], eff_threshold, plan["action"],
         plan.get("reason", "square_off"),
     )
     if plan["action"] != "square_off":
         return out  # below threshold: open orders are reported only, never touched
+
+    trigger_rule = PROFIT_EXIT_REASON_OPENING if window_label.startswith("opening_") else PROFIT_EXIT_REASON
+    if execute and snap and os.path.exists(snap_path):
+        c_leg_res = (result.get("legs") or {}).get("CALL") or {}
+        p_leg_res = (result.get("legs") or {}).get("PUT") or {}
+        record_paper_target_exit(
+            filepath=snap_path,
+            target_hit=True,
+            hit_ts=int(now.timestamp()),
+            call_price=c_leg_res.get("ltp") or c_leg_res.get("prior_sold_price"),
+            put_price=p_leg_res.get("ltp") or p_leg_res.get("prior_sold_price"),
+            pnl_pts=round(float(result.get("total_pl") or 0.0) / max(1, int(c_leg_res.get("buy_qty") or 65)), 2),
+            pnl_pct=evaluated_pct,
+            pnl_inr=result.get("total_pl"),
+            trigger_rule=trigger_rule,
+            cycle_id=result["cycle_id"],
+        )
+
+    if is_paper_cycle:
+        out["action"] = "paper_target_recorded"
+        out["note"] = "PAPER_ENTRY cycle: pure strategy profit exit recorded; zero broker calls made."
+        return out
+
+    live_sequence = [
+        step for step in plan["sequence"]
+        if is_live_leg_open(snap, step["opt_type"], fallback=row)
+    ]
+    if not live_sequence:
+        out["action"] = "skipped_all_legs_already_closed"
+        out["note"] = "Strategy target hit & recorded in paper P&L; all live legs already MANUAL_CLOSED/BOT_CLOSED."
+        return out
+
     if not execute:
         out["note"] = "dry-run: nothing sent. Re-run with --execute to cancel open orders and square off."
         if open_orders:
@@ -869,7 +1080,7 @@ def run_profit_exit(track: str, threshold_pct: Optional[float] = None, execute: 
             out["action"] = "aborted_broker_lock_held"
             return out
 
-        # 3. Threshold met: cancel this cycle's open orders and confirm before any SELL.
+        # 3. Threshold met: cancel open orders belonging to live OPEN legs and confirm before any SELL.
         if open_orders:
             logger.info("[CYCLE-PL][%s] Cancelling %d open cycle order(s) before square-off.", track.upper(), len(open_orders))
             cancel = _cancel_and_confirm(view, open_orders)
@@ -893,11 +1104,15 @@ def run_profit_exit(track: str, threshold_pct: Optional[float] = None, execute: 
                 out["action"] = "aborted_open_orders_not_cancelled"
                 return out
 
-        # 4. Sequential square-off: higher-P&L leg first; second leg only after the first is confirmed filled.
+        # 4. Sequential square-off: strictly for live OPEN legs!
         expiry_iso = _expiry_iso(result["expiry"])
-        exit_reason = PROFIT_EXIT_REASON_OPENING if window_label.startswith("opening_") else PROFIT_EXIT_REASON
+        exit_reason = trigger_rule
         fills = []
-        for step in plan["sequence"]:
+        for step in live_sequence:
+            if not is_live_leg_open(snap, step["opt_type"], fallback=row):
+                logger.info("[CYCLE-PL][%s] Leg %s already closed in live_execution; skipping.", track.upper(), step["leg"])
+                fills.append({"leg": step["leg"], "skipped": "already closed in live_execution"})
+                continue
             qty_now = _fresh_open_qty(view, step["instrument_token"])
             if qty_now <= 0:
                 logger.info("[CYCLE-PL][%s] Leg %s already flat at broker; skipping.", track.upper(), step["leg"])

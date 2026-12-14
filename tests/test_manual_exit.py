@@ -38,6 +38,12 @@ def _snapshot(cycle_id, call_status="TRAILING_STOP_CLOSED", put_status="ACTIVE",
         "strategy_name": strategy, "cycle_id": cycle_id, "status": "ongoing", "expiry_date": "20261109",
         "call_strike": 23500, "put_strike": 23700, "call_buy_price": 255.55, "put_buy_price": 236.35,
         "broker": "upstox", "entry_status": "FILLED", "entry_qty": 65,
+        "live_execution": {
+            "entry_mode": "LIVE",
+            "broker": "upstox",
+            "call_leg": {"status": "BOT_CLOSED" if call_status != "ACTIVE" else "OPEN", "exit_price": 437.95 if call_status != "ACTIVE" else None},
+            "put_leg": {"status": "BOT_CLOSED" if put_status != "ACTIVE" else "OPEN", "exit_price": None},
+        },
         "alpha_fsm": {
             "state": "SOLO_PUT", "moneyness": "ITM", "total_initial_cost": 491.9, "total_extrinsic_risk": 291.9,
             "call_leg": {"strike": 23500, "buy_price": 255.55, "status": call_status, "exit_price": 437.95,
@@ -189,13 +195,13 @@ def test_mark_manual_exit_updates_fsm_store_and_redis(stores):
     plan = mme.mark_manual_exit("tuesday", "PUT", 152.40, 1793856000, snapshot_file=str(stores["tue_snap"]),
                                 active_file=str(stores["active"]), redis_client=r)
     snap = json.loads(stores["tue_snap"].read_text())
-    put = snap["alpha_fsm"]["put_leg"]
-    assert put["status"] == "MANUAL_CLOSED" and put["exit_price"] == 152.40
-    assert put["realized_pnl"] == round(152.40 - 236.35, 2)
-    assert snap["alpha_fsm"]["state"] == "FLAT"
-    assert snap["alpha_fsm"]["realized_pnl_pts"] == round(182.4 + 152.40 - 236.35, 2)
+    live_put = snap["live_execution"]["put_leg"]
+    assert live_put["status"] == "MANUAL_CLOSED" and live_put["exit_price"] == 152.40
+    # Pure strategy Alpha FSM remains completely isolated from manual fills
+    assert snap["alpha_fsm"]["put_leg"]["status"] == "ACTIVE"
+    assert snap["alpha_fsm"]["state"] == "SOLO_PUT"
     rec = json.loads(stores["active"].read_text())["5day_strategy"]
-    assert rec["exit_signals"]["alpha_fsm"]["put_triggered"] is True
+    assert rec["live_execution"]["put_leg"]["status"] == "MANUAL_CLOSED"
     assert rec["manual_exits"][0]["price"] == 152.40
     assert r.get(f"fno:upstox:exited:tue:{EXPIRY}:23700:PE") == "65"
     assert r.get(f"fno:upstox:enabled:tue:{EXPIRY}:23700:PE") is None
@@ -215,7 +221,7 @@ def test_mark_manual_exit_dry_run_writes_nothing(stores):
 
 
 def test_mark_manual_exit_refuses_closed_leg(stores):
-    with pytest.raises(RuntimeError, match="already TRAILING_STOP_CLOSED"):
+    with pytest.raises(RuntimeError, match="already BOT_CLOSED"):
         mme.mark_manual_exit("tuesday", "CALL", 437.95, 1793856000, snapshot_file=str(stores["tue_snap"]),
                              active_file=str(stores["active"]), redis_client=FakeRedis())
 

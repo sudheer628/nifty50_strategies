@@ -74,6 +74,7 @@ from common.storage import (
     save_active_snapshot,
     load_active_snapshot,
     update_active_fsm_state,
+    init_live_execution_state,
     insert_gate_deferred_shadow,
 )
 
@@ -767,6 +768,7 @@ def collect_once(
                     else {"status": "MIDWEEK_FALLBACK", "should_enter": True}
                 )
             ),
+            "live_execution": init_live_execution_state(entry_status, broker_name),
             "alpha_fsm": init_fsm_state(
                 call_strike=call_strike,
                 put_strike=put_strike,
