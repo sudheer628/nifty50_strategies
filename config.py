@@ -48,11 +48,11 @@ STRATEGY_NAME_THURSDAY = "nifty50_thursday_3day_collector"
 # ---------------------------------------------------------------------------
 TUESDAY_BROKER = os.getenv("TUESDAY_BROKER", "upstox").lower().strip()
 THURSDAY_BROKER = os.getenv("THURSDAY_BROKER", "upstox").lower().strip()
-SUPPORTED_BROKERS = ("upstox", "angelone", "kotak")
+SUPPORTED_BROKERS = ("upstox", "angelone", "kotak", "sahi")
 
 
 def normalize_broker_name(broker: Optional[str]) -> str:
-    """Normalize broker aliases to canonical names ('upstox', 'angelone', 'kotak')."""
+    """Normalize broker aliases to canonical names ('upstox', 'angelone', 'kotak', 'sahi')."""
     b = str(broker or "").lower().strip()
     if b in ("angelone", "angel"):
         return "angelone"
@@ -60,6 +60,8 @@ def normalize_broker_name(broker: Optional[str]) -> str:
         return "upstox"
     if b in ("kotak", "kotakneo", "kotak_neo", "neo"):
         return "kotak"
+    if b == "sahi":
+        return "sahi"
     return b
 
 
@@ -96,7 +98,7 @@ def get_broker_for_track(track: str, redis_client=None) -> str:
       - '3day_strategy', '3day', 'thursday', 'thu' -> returns THURSDAY_BROKER
 
     Returns:
-      Normalized broker name ('upstox', 'angelone', or 'kotak').
+      Normalized broker name ('upstox', 'angelone', 'kotak', or 'sahi').
 
     Raises:
       ValueError if track is unrecognized or resolved broker is unsupported.
@@ -442,3 +444,9 @@ ANGELONE_INSTRUMENT_MASTER_URL = (
     "https://margincalculator.angelone.in/"
     "OpenAPI_File/files/OpenAPIScripMaster.json"
 )
+
+# ---------------------------------------------------------------------------
+# Sahi Trading API
+# ---------------------------------------------------------------------------
+SAHI_REDIS_KEY = os.getenv("SAHI_REDIS_KEY", "sahi_access_token")
+SAHI_VALIDITY_KEY = os.getenv("SAHI_VALIDITY_KEY", "is_valid_sahi_token")

@@ -107,7 +107,7 @@ OTHER_CYCLE_TAGS = {"TUE-SL", "TRAIL-SL"}
 ANGELONE_BASE = os.getenv("ANGELONE_BASE_URL", "https://apiconnect.angelone.in").rstrip("/")
 PRODUCT_CARRYFORWARD = "CARRYFORWARD"
 PRODUCT_NRML = "CARRYFORWARD"
-PRODUCT_MAP = {"angelone": "CARRYFORWARD", "angel": "CARRYFORWARD", "upstox": "D", "kotak": "NRML", "kotakneo": "NRML"}
+PRODUCT_MAP = {"angelone": "CARRYFORWARD", "angel": "CARRYFORWARD", "upstox": "D", "kotak": "NRML", "kotakneo": "NRML", "sahi": "M"}
 
 ORDER_TYPE_SLM = "STOPLOSS_MARKET"
 ORDER_TYPE_SL = "STOPLOSS_LIMIT"
@@ -119,7 +119,7 @@ DEFAULT_BROKER = os.getenv("THURSDAY_BROKER", "upstox").lower().strip()
 DEFAULT_LOCK_KEY = "fno:lock:exit_order_manager:thursday"
 
 OPEN_ORDER_STATUSES = {
-    "open", "pending", "modify_pending", "trigger_pending", "open_pending",
+    "open", "openpartial", "pending", "modify_pending", "trigger_pending", "open_pending",
     "cancel_pending", "replace_pending", "validation_pending",
     "put_order_req_received", "after_market_order_req_received",
     "partially_filled", "partiallyfilled",
@@ -418,6 +418,11 @@ def parse_tradingsymbol(tradingsymbol: str) -> Dict[str, str]:
     m_compact = re.match(r"^([A-Z]+)(\d{2}[1-9OND]\d{2})(\d{4,5})(CE|PE)$", raw)
     if m_compact:
         return {"underlying": m_compact.group(1), "expiry": m_compact.group(2), "strike": m_compact.group(3), "option_type": m_compact.group(4), "raw": raw}
+    # Sahi format: NIFTY29DEC26C24500 / NIFTY27OCT26P25000 (C/P before strike)
+    m_sahi = re.match(r"^([A-Z]+)(\d{1,2}[A-Z]{3}\d{2})(C|P)(\d{4,6})$", raw)
+    if m_sahi:
+        opt = "CE" if m_sahi.group(3) == "C" else "PE"
+        return {"underlying": m_sahi.group(1), "expiry": m_sahi.group(2), "strike": m_sahi.group(4), "option_type": opt, "raw": raw}
     m4 = re.match(r"^(.*?)(\d+)(CE|PE)$", raw)
     if m4:
         return {"underlying": m4.group(1), "expiry": "UNKNOWN", "strike": m4.group(2), "option_type": m4.group(3), "raw": raw}

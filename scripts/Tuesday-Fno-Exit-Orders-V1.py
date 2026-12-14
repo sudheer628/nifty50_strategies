@@ -104,7 +104,7 @@ DEFAULT_BROKER = os.getenv("TUESDAY_BROKER", "upstox").lower().strip()
 
 UPSTOX_BASE = os.getenv("UPSTOX_BASE_URL", "https://api.upstox.com").rstrip("/")
 PRODUCT_NRML = "D"
-PRODUCT_MAP = {"upstox": "D", "angelone": "CARRYFORWARD", "angel": "CARRYFORWARD", "icici": "NRML", "breeze": "NRML", "kotak": "NRML", "kotakneo": "NRML"}
+PRODUCT_MAP = {"upstox": "D", "angelone": "CARRYFORWARD", "angel": "CARRYFORWARD", "icici": "NRML", "breeze": "NRML", "kotak": "NRML", "kotakneo": "NRML", "sahi": "M"}
 
 ORDER_TYPE_SLM = "SL-M"
 ORDER_TYPE_SL = "SL"
@@ -114,7 +114,7 @@ TICK_SIZE = 0.05
 DEFAULT_LOT_SIZE = int(os.getenv("NIFTY_LOT_SIZE", "65"))
 
 OPEN_ORDER_STATUSES = {
-    "open", "pending", "modify_pending", "trigger_pending", "open_pending",
+    "open", "openpartial", "pending", "modify_pending", "trigger_pending", "open_pending",
     "cancel_pending", "replace_pending", "validation_pending",
     "put_order_req_received", "after_market_order_req_received",
     "partially_filled", "partiallyfilled",
@@ -396,6 +396,11 @@ def parse_tradingsymbol(tradingsymbol: str) -> Dict[str, str]:
     m_compact = re.match(r"^([A-Z]+)(\d{2}[1-9OND]\d{2})(\d{4,5})(CE|PE)$", raw)
     if m_compact:
         return {"underlying": m_compact.group(1), "expiry": m_compact.group(2), "strike": m_compact.group(3), "option_type": m_compact.group(4), "raw": raw}
+    # Sahi format: NIFTY29DEC26C24500 / NIFTY27OCT26P25000 (C/P before strike)
+    m_sahi = re.match(r"^([A-Z]+)(\d{1,2}[A-Z]{3}\d{2})(C|P)(\d{4,6})$", raw)
+    if m_sahi:
+        opt = "CE" if m_sahi.group(3) == "C" else "PE"
+        return {"underlying": m_sahi.group(1), "expiry": m_sahi.group(2), "strike": m_sahi.group(4), "option_type": opt, "raw": raw}
     # Fallback generic
     m4 = re.match(r"^(.*?)(\d+)(CE|PE)$", raw)
     if m4:

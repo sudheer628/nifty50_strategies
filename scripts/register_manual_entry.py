@@ -105,6 +105,10 @@ def parse_tradingsymbol(tradingsymbol: str) -> Dict[str, str]:
     m_compact = re.match(r"^([A-Z]+)(\d{2}[1-9OND]\d{2})(\d{4,5})(CE|PE)$", raw)
     if m_compact:
         return {"underlying": m_compact.group(1), "expiry": m_compact.group(2), "strike": m_compact.group(3), "option_type": m_compact.group(4), "raw": raw}
+    m_sahi = re.match(r"^([A-Z]+)(\d{1,2}[A-Z]{3}\d{2})(C|P)(\d{4,6})$", raw)
+    if m_sahi:
+        opt = "CE" if m_sahi.group(3) == "C" else "PE"
+        return {"underlying": m_sahi.group(1), "expiry": m_sahi.group(2), "strike": m_sahi.group(4), "option_type": opt, "raw": raw}
     m_gen = re.match(r"^(.*?)(\d+)(CE|PE)$", raw)
     if m_gen:
         return {"underlying": m_gen.group(1), "expiry": "UNKNOWN", "strike": m_gen.group(2), "option_type": m_gen.group(3), "raw": raw}

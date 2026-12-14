@@ -337,9 +337,9 @@ def _resolve_leg(broker: BrokerView, leg_name: str, opt_type: str, db_row: Dict[
         instrument_token = str(buy_order.get("instrument_token") or "")
         symbol = str(buy_order.get("trading_symbol") or "")
         buy_qty = int(_f(buy_order.get("filled_quantity")))
-        if str(buy_order.get("status") or "").lower() != "complete":
+        if str(buy_order.get("status") or "").lower() not in ("complete", "completed", "filled"):
             warnings.append(f"{leg_name}: BUY order {order_id} status is {buy_order.get('status')!r}")
-        if buy_tag and str(buy_order.get("tag") or "") != buy_tag:
+        if buy_tag and buy_order.get("tag") and str(buy_order.get("tag") or "") != buy_tag:
             warnings.append(f"{leg_name}: BUY order {order_id} tag {buy_order.get('tag')!r} != {buy_tag!r}")
         broker_avg = _f(buy_order.get("average_price"))
         if broker_avg > 0 and abs(broker_avg - db_buy_price) > PRICE_MISMATCH_TOLERANCE:

@@ -105,6 +105,17 @@ class TestConfigBrokerRouting:
             assert get_broker_for_track("5day_strategy") == "kotak"
             assert get_broker_for_track("3day_strategy") == "angelone"
 
+    def test_sahi_configuration(self):
+        """Sahi broker routing is supported on Tuesday and Thursday tracks."""
+        with patch.dict(os.environ, {"TUESDAY_BROKER": "sahi", "THURSDAY_BROKER": "sahi"}):
+            assert get_broker_for_track("5day_strategy") == "sahi"
+            assert get_broker_for_track("tuesday") == "sahi"
+            assert get_broker_for_track("3day_strategy") == "sahi"
+            assert get_broker_for_track("thursday") == "sahi"
+        with patch.dict(os.environ, {"TUESDAY_BROKER": "SAHI", "THURSDAY_BROKER": "upstox"}):
+            assert get_broker_for_track("5day_strategy") == "sahi"
+            assert get_broker_for_track("3day_strategy") == "upstox"
+
     def test_whitespace_and_case_normalization(self):
         """Broker names with mixed case and whitespace normalize cleanly."""
         with patch.dict(os.environ, {"TUESDAY_BROKER": "  UpStOx  ", "THURSDAY_BROKER": "  AngelOne  "}):
@@ -237,6 +248,9 @@ class TestBrokerAdapterPolymorphism:
         assert kotak.name == "kotak"
         kotak_alias = get_broker_adapter("kotakneo")
         assert kotak_alias.name == "kotak"
+
+        sahi = get_broker_adapter("sahi")
+        assert sahi.name == "sahi"
 
     def test_get_broker_adapter_unsupported_raises(self):
         with pytest.raises(ValueError, match="Unsupported broker 'dhan'"):

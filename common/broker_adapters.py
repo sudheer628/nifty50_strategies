@@ -37,7 +37,7 @@ TICK_SIZE = 0.05
 REQUEST_TIMEOUT = 15
 
 OPEN_ORDER_STATUSES = {
-    "open", "pending", "modify_pending", "trigger_pending", "open_pending",
+    "open", "openpartial", "pending", "modify_pending", "trigger_pending", "open_pending",
     "cancel_pending", "replace_pending", "validation_pending",
     "put_order_req_received", "after_market_order_req_received",
     "partially_filled", "partiallyfilled",
@@ -68,7 +68,7 @@ def normalize_order_status(status: Any) -> str:
 
 
 def is_derivative_position(pos: Dict[str, Any]) -> bool:
-    exch = str(pos.get("exchange") or "").upper()
+    exch = str(pos.get("exchange") or pos.get("exchange_segment") or "").upper()
     token = str(pos.get("instrument_token") or pos.get("symboltoken") or "").upper()
     if exch in DERIVATIVE_EXCHANGES:
         return True
@@ -107,6 +107,11 @@ def parse_tradingsymbol(tradingsymbol: str) -> Dict[str, str]:
     m_compact = re.match(r"^([A-Z]+)(\d{2}[1-9OND]\d{2})(\d{4,5})(CE|PE)$", raw)
     if m_compact:
         return {"underlying": m_compact.group(1), "expiry": m_compact.group(2), "strike": m_compact.group(3), "option_type": m_compact.group(4), "raw": raw}
+    # Sahi format: NIFTY29DEC26C24500 / NIFTY27OCT26P25000 (C/P before strike)
+    m_sahi = re.match(r"^([A-Z]+)(\d{1,2}[A-Z]{3}\d{2})(C|P)(\d{4,6})$", raw)
+    if m_sahi:
+        opt = "CE" if m_sahi.group(3) == "C" else "PE"
+        return {"underlying": m_sahi.group(1), "expiry": m_sahi.group(2), "strike": m_sahi.group(4), "option_type": opt, "raw": raw}
     m4 = re.match(r"^(.*?)(\d+)(CE|PE)$", raw)
     if m4:
         return {"underlying": m4.group(1), "expiry": "UNKNOWN", "strike": m4.group(2), "option_type": m4.group(3), "raw": raw}
@@ -125,7 +130,7 @@ def contract_match_status(
     """
     if isinstance(parsed_or_symbol, dict):
         raw = parsed_or_symbol
-        symbol = str(raw.get("tradingsymbol") or raw.get("trading_symbol") or "")
+        symbol = str(raw.get("tradingsymbol") or raw.get("trading_symbol") or raw.get("symbol") or "")
         det = parse_tradingsymbol(symbol) if symbol else {}
         det["underlying"] = raw.get("underlying") or det.get("underlying")
         det["strike"] = raw.get("strike") or raw.get("strike_price") or raw.get("strikeprice") or det.get("strike")
@@ -222,8 +227,8 @@ def parse_positions(raw: Any, include_closed: bool = False) -> Union[Tuple[List[
     for p in source_positions:
         if isinstance(p, dict):
             norm_p = dict(p)
-            tok = str(p.get("instrument_token") or p.get("symboltoken") or "").strip()
-            sym = str(p.get("tradingsymbol") or p.get("trading_symbol") or "").strip().upper()
+            tok = str(p.get("instrument_token") or p.get("symboltoken") or p.get("instrument_id") or "").strip()
+            sym = str(p.get("tradingsymbol") or p.get("trading_symbol") or p.get("symbol") or "").strip().upper()
             prod = str(p.get("product") or p.get("producttype") or "CARRYFORWARD").strip().upper()
             qty = _position_quantity(p)
             avg_price = _to_float(
@@ -294,7 +299,7 @@ def parse_order_book(raw: Any) -> List[Dict[str, Any]]:
         norm_o = dict(o)
         oid = str(o.get("order_id") or o.get("orderid") or "").strip()
         tok = str(o.get("instrument_token") or o.get("symboltoken") or "").strip()
-        sym = str(o.get("trading_symbol") or o.get("tradingsymbol") or "").strip().upper()
+        sym = str(o.get("trading_symbol") or o.get("tradingsymbol") or o.get("symbol") or "").strip().upper()
         status = str(o.get("status") or o.get("orderstatus") or "").strip()
         ttype = str(o.get("transaction_type") or o.get("transactiontype") or "").strip().upper()
         otype = str(o.get("order_type") or o.get("ordertype") or "").strip().upper()
@@ -988,8 +993,10 @@ def get_broker_adapter(broker: str) -> BrokerAdapter:
         b = "upstox"
     elif b in ("kotak", "kotakneo", "kotak_neo", "neo"):
         b = "kotak"
+    elif b == "sahi":
+        b = "sahi"
     else:
-        raise ValueError(f"Unsupported broker '{broker}'. Must be 'upstox', 'angelone', or 'kotak'.")
+        raise ValueError(f"Unsupported broker '{broker}'. Must be 'upstox', 'angelone', 'kotak', or 'sahi'.")
 
     if b not in _ADAPTER_REGISTRY:
         if b == "upstox":
@@ -999,4 +1006,7 @@ def get_broker_adapter(broker: str) -> BrokerAdapter:
         elif b == "kotak":
             from common.kotak_neo_adapter import KotakNeoAdapter
             _ADAPTER_REGISTRY[b] = KotakNeoAdapter()
+        elif b == "sahi":
+            from common.sahi_adapter import SahiAdapter
+            _ADAPTER_REGISTRY[b] = SahiAdapter()
     return _ADAPTER_REGISTRY[b]

@@ -90,6 +90,9 @@ STATUS_SYNONYMS = {
     "cancelled": "cancelled",
     "canceled": "cancelled",
     "open": "open",
+    "openpartial": "open",
+    "partial_filled": "partial_filled",
+    "partialfilled": "partial_filled",
     "pending": "open",
     "validation pending": "open",
     "trigger pending": "open",
@@ -246,8 +249,19 @@ def get_broker_token(broker: str, redis_client=None) -> str:
                 return MOCK_TOKEN
             raise RuntimeError(f"No access token found for Kotak Neo in Redis or environment: {exc}")
 
+    elif broker == "sahi":
+        if os.getenv("TEST_MODE") == "true" or os.getenv("MOCK_BROKER") == "true":
+            return MOCK_TOKEN
+        try:
+            from common.broker_adapters import get_broker_adapter
+            return get_broker_adapter("sahi").get_access_token(redis_client=redis_client)
+        except Exception as exc:
+            if os.getenv("TEST_MODE") == "true" or os.getenv("MOCK_BROKER") == "true":
+                return MOCK_TOKEN
+            raise RuntimeError(f"No access token found for Sahi in Redis or environment: {exc}")
+
     else:
-        raise ValueError(f"Unsupported broker '{broker}'. Must be 'upstox', 'angelone', or 'kotak'.")
+        raise ValueError(f"Unsupported broker '{broker}'. Must be 'upstox', 'angelone', 'kotak', or 'sahi'.")
 
 
 # ---------------------------------------------------------------------------
@@ -290,6 +304,10 @@ def get_available_funds(broker: str, token: str) -> float:
     elif broker in ("kotak", "kotakneo", "kotak_neo", "neo"):
         from common.broker_adapters import get_broker_adapter
         return get_broker_adapter("kotak").get_available_funds(token)
+
+    elif broker == "sahi":
+        from common.broker_adapters import get_broker_adapter
+        return get_broker_adapter("sahi").get_available_funds(token)
 
     raise ValueError(f"Unsupported broker '{broker}' for funds check")
 
@@ -342,6 +360,15 @@ def preflight_entry(
         put_sym = put_contract.get("trading_symbol") or put_contract.get("tradingsymbol") or put_contract.get("trdSym")
         if not call_sym or not put_sym:
             return False, f"Kotak Neo contract missing trading_symbol: call={call_sym}, put={put_sym}", {}
+    elif broker == "sahi":
+        call_sym = call_contract.get("symbol") or call_contract.get("trading_symbol") or call_contract.get("tradingsymbol")
+        put_sym = put_contract.get("symbol") or put_contract.get("trading_symbol") or put_contract.get("tradingsymbol")
+        if not call_sym or not put_sym:
+            return False, f"Sahi contract missing symbol: call={call_sym}, put={put_sym}", {}
+        for label, c in (("CALL", call_contract), ("PUT", put_contract)):
+            freeze_qty = int(_to_float(c.get("freeze_quantity"), 0))
+            if freeze_qty > 0 and quantity > freeze_qty:
+                return False, f"Order quantity {quantity} exceeds Sahi freeze quantity ({freeze_qty}) for {label}", {}
     else:
         return False, f"Unsupported broker '{broker}'", {}
 
@@ -509,9 +536,10 @@ def place_market_order(
             "response": body,
         }
 
-    elif broker in ("kotak", "kotakneo", "kotak_neo", "neo"):
+    elif broker in ("kotak", "kotakneo", "kotak_neo", "neo", "sahi"):
+        canonical_broker = "sahi" if broker == "sahi" else "kotak"
         from common.broker_adapters import get_broker_adapter
-        adapter = get_broker_adapter("kotak")
+        adapter = get_broker_adapter(canonical_broker)
         res = adapter.place_market_order(
             token=token,
             contract=contract,
@@ -524,7 +552,7 @@ def place_market_order(
                 "success": True,
                 "order_id": res.get("order_id"),
                 "status": "submitted",
-                "broker": "kotak",
+                "broker": canonical_broker,
                 "quantity": quantity,
                 "transaction_type": transaction_type,
                 "response": res.get("response"),
@@ -534,8 +562,8 @@ def place_market_order(
             "order_id": None,
             # 'unknown' = request may have reached the broker; caller must reconcile, not assume rejection
             "status": "unknown" if res.get("unknown_state") else "rejected",
-            "broker": "kotak",
-            "error": res.get("error", "Unknown Kotak order error"),
+            "broker": canonical_broker,
+            "error": res.get("error", f"Unknown {canonical_broker} order error"),
             "http_status": res.get("http_status"),
             "response": res.get("response"),
         }
@@ -577,9 +605,10 @@ def cancel_broker_order(
         success = 200 <= resp.status_code < 300 and isinstance(body, dict) and body.get("status") is True
         return {"action": "cancel", "order_id": order_id, "success": success, "http_status": resp.status_code, "response": body}
 
-    elif broker in ("kotak", "kotakneo", "kotak_neo", "neo"):
+    elif broker in ("kotak", "kotakneo", "kotak_neo", "neo", "sahi"):
+        canonical_broker = "sahi" if broker == "sahi" else "kotak"
         from common.broker_adapters import get_broker_adapter
-        return get_broker_adapter("kotak").cancel_order(token=token, order_id=str(order_id), variety=variety)
+        return get_broker_adapter(canonical_broker).cancel_order(token=token, order_id=str(order_id), variety=variety)
 
     raise ValueError(f"Unsupported broker '{broker}'")
 
@@ -652,9 +681,10 @@ def fetch_normalized_orders(broker: str, token: str) -> List[Dict[str, Any]]:
             })
         return normalized
 
-    elif broker in ("kotak", "kotakneo", "kotak_neo", "neo"):
+    elif broker in ("kotak", "kotakneo", "kotak_neo", "neo", "sahi"):
+        canonical_broker = "sahi" if broker == "sahi" else "kotak"
         from common.broker_adapters import get_broker_adapter
-        orders = get_broker_adapter("kotak").fetch_order_book(token)
+        orders = get_broker_adapter(canonical_broker).fetch_order_book(token)
         normalized = []
         for o in orders:
             oid = str(o.get("order_id") or o.get("orderid") or "")
@@ -779,9 +809,10 @@ def fetch_broker_positions(broker: str, token: str) -> List[Dict[str, Any]]:
             raise RuntimeError(f"AngelOne positions API error: {body.get('message') or body}")
         return body.get("data") or []
 
-    elif broker in ("kotak", "kotakneo", "kotak_neo", "neo"):
+    elif broker in ("kotak", "kotakneo", "kotak_neo", "neo", "sahi"):
+        canonical_broker = "sahi" if broker == "sahi" else "kotak"
         from common.broker_adapters import get_broker_adapter
-        res = get_broker_adapter("kotak").fetch_positions(token)
+        res = get_broker_adapter(canonical_broker).fetch_positions(token)
         return res.get("data") or []
 
     raise ValueError(f"Unsupported broker '{broker}' for positions check")
@@ -897,13 +928,25 @@ def check_duplicate_entry_guard(
 
     # 2. Check broker order book
     try:
+        target_buy_symbols = {
+            str(c.get(k) or "").strip().upper()
+            for c in (call_contract, put_contract)
+            for k in ("symbol", "trading_symbol", "tradingsymbol")
+        } - {""}
         orders = fetch_normalized_orders(broker, token)
         for o in orders:
             raw_order = o.get("raw") or {}
             o_tag = str(raw_order.get("tag") or o.get("tag") or "").upper()
             o_txn = str(o.get("transaction_type") or "").upper()
             o_status = str(o.get("status") or "").lower()
-            if o_txn == "BUY" and o_tag == tag.upper() and o_status in ("filled", "complete", "completed", "open", "submitted", "trigger pending"):
+            o_sym = str(o.get("trading_symbol") or o.get("symbol") or "").strip().upper()
+            active_buy_status = o_status in (
+                "filled", "complete", "completed", "open", "openpartial", "partial_filled",
+                "submitted", "trigger pending",
+            )
+            tag_matches = (o_tag == tag.upper())
+            untagged_contract_match = (broker.lower().strip() == "sahi" and not o_tag and o_sym in target_buy_symbols)
+            if o_txn == "BUY" and active_buy_status and (tag_matches or untagged_contract_match):
                 oid = o.get("order_id")
                 return True, f"Broker order book already has {tag} order {oid} with status '{o_status}'"
     except Exception as exc:
@@ -1705,6 +1748,10 @@ def resolve_live_buy_contracts(
         from common.kotak_neo_adapter import resolve_kotak_option_contract
         call_contract = resolve_kotak_option_contract(expiry_angelone, call_strike, "CE", token=b_token)
         put_contract = resolve_kotak_option_contract(expiry_angelone, put_strike, "PE", token=b_token)
+    elif broker_norm == "sahi":
+        from common.sahi_adapter import resolve_sahi_option_contract
+        call_contract = resolve_sahi_option_contract(expiry_angelone, call_strike, "CE", token=b_token)
+        put_contract = resolve_sahi_option_contract(expiry_angelone, put_strike, "PE", token=b_token)
     else:
         from common.angelone_client import resolve_option_token
         call_contract = resolve_option_token(expiry_angelone, call_strike, "CE")
@@ -1744,8 +1791,8 @@ def execute_paired_market_buy(
     5. Atomic rollback if either leg fails.
     """
     broker = (broker or "").lower().strip()
-    if broker not in ("upstox", "angelone", "angel", "kotak", "kotakneo", "kotak_neo", "neo"):
-        raise ValueError(f"Unsupported broker '{broker}'. Must be one of ('upstox', 'angelone', 'kotak').")
+    if broker not in ("upstox", "angelone", "angel", "kotak", "kotakneo", "kotak_neo", "neo", "sahi"):
+        raise ValueError(f"Unsupported broker '{broker}'. Must be one of ('upstox', 'angelone', 'kotak', 'sahi').")
 
     # 1. Acquire Token
     try:
